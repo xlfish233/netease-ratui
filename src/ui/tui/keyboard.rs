@@ -31,6 +31,16 @@ pub(super) async fn handle_key(
             {
                 let _ = tx.send(AppCommand::UiToggleHelp).await;
             }
+            // 用户把 UiToggleHelp 重绑到其他键（并解绑 '?'）时，新键也能关闭帮助浮层
+            code
+                if code != KeyCode::Esc
+                    && app
+                        .keybindings
+                        .resolve(code)
+                        .is_some_and(|a| a == KeyAction::UiToggleHelp) =>
+            {
+                let _ = tx.send(AppCommand::UiToggleHelp).await;
+            }
             _ => {}
         }
         return false;
@@ -45,10 +55,16 @@ pub(super) async fn handle_key(
             KeyCode::Enter => {
                 let _ = tx.send(AppCommand::MenuSelect).await;
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 let _ = tx.send(AppCommand::MenuMoveUp).await;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Char('k') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let _ = tx.send(AppCommand::MenuMoveUp).await;
+            }
+            KeyCode::Down => {
+                let _ = tx.send(AppCommand::MenuMoveDown).await;
+            }
+            KeyCode::Char('j') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let _ = tx.send(AppCommand::MenuMoveDown).await;
             }
             _ => {}
@@ -58,9 +74,11 @@ pub(super) async fn handle_key(
 
     // Configurable global keybindings (Quit, Help, Menu, PlayerPrev/Next, CycleMode)
     // These are resolved via the keybindings HashMap instead of hardcoded match branches.
-    if key.modifiers == KeyModifiers::NONE
-        && let Some(action) = app.keybindings.resolve(key.code)
-    {
+    // crossterm 0.29 对所有大写 Char 事件附带 SHIFT 修饰键，因此裸键 resolve 需放行
+    // 「无修饰」或「仅 SHIFT + 字符键」两种情况；Ctrl/Alt 等其他组合仍走各自专属分支。
+    let bare_or_shifted_char = key.modifiers == KeyModifiers::NONE
+        || (key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Char(_)));
+    if bare_or_shifted_char && let Some(action) = app.keybindings.resolve(key.code) {
         match action {
             KeyAction::Quit => {
                 let _ = tx.send(AppCommand::Quit).await;
@@ -281,10 +299,10 @@ pub(super) async fn handle_key(
             } else {
                 // QR login mode
                 match key.code {
-                    KeyCode::Char('l') => {
+                    KeyCode::Char('l') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         let _ = tx.send(AppCommand::LoginGenerateQr).await;
                     }
-                    KeyCode::Char('c') => {
+                    KeyCode::Char('c') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         let _ = tx.send(AppCommand::LoginToggleCookieInput).await;
                     }
                     _ => {}
@@ -296,7 +314,9 @@ pub(super) async fn handle_key(
                 AppViewSnapshot::Playlists(state) => state.playlist_mode,
                 _ => PlaylistMode::List,
             };
-            if matches!(key.code, KeyCode::Char('b')) {
+            if matches!(key.code, KeyCode::Char('b'))
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+            {
                 let _ = tx.send(AppCommand::Back).await;
                 return false;
             }
@@ -332,7 +352,10 @@ pub(super) async fn handle_key(
                     KeyCode::Enter if matches!(playlist_mode, PlaylistMode::List) => {
                         let _ = tx.send(AppCommand::PlaylistsOpenSelected).await;
                     }
-                    KeyCode::Char('p') if matches!(playlist_mode, PlaylistMode::Tracks) => {
+                    KeyCode::Char('p')
+                        if matches!(playlist_mode, PlaylistMode::Tracks)
+                            && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
                         let _ = tx.send(AppCommand::PlaylistTracksPlaySelected).await;
                     }
                     KeyCode::Up => match playlist_mode {
@@ -401,7 +424,9 @@ pub(super) async fn handle_key(
                 let _ = tx.send(AppCommand::SearchInputChar { c }).await;
             }
             (UiFocus::HeaderSearch, KeyCode::Char(_)) => {}
-            (UiFocus::BodyCenter, KeyCode::Char('p')) => {
+            (UiFocus::BodyCenter, KeyCode::Char('p'))
+                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 let _ = tx.send(AppCommand::SearchPlaySelected).await;
             }
             (UiFocus::BodyCenter, KeyCode::Up) => {
@@ -429,10 +454,10 @@ pub(super) async fn handle_key(
                 return false;
             }
             match key.code {
-                KeyCode::Char('o') => {
+                KeyCode::Char('o') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     let _ = tx.send(AppCommand::LyricsToggleFollow).await;
                 }
-                KeyCode::Char('g') => {
+                KeyCode::Char('g') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     let _ = tx.send(AppCommand::LyricsGotoCurrent).await;
                 }
                 KeyCode::Up => {
@@ -1692,5 +1717,140 @@ mod tests {
             cmd
         );
         assert!(rx2.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// Helper: create a press KeyEvent with modifiers
+    fn press_key_with_modifiers(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        }
+    }
+
+    /// crossterm 0.29 对大写 Char 事件附带 SHIFT：Shift+M（即 Char('M')+SHIFT）
+    /// 必须仍能命中默认绑定的 PlayerCycleMode
+    #[tokio::test]
+    async fn uppercase_m_with_shift_sends_player_cycle_mode() {
+        let app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        let app = AppSnapshot::from_app(&app);
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        let should_quit = handle_key(
+            &app,
+            press_key_with_modifiers(KeyCode::Char('M'), KeyModifiers::SHIFT),
+            &tx,
+        )
+        .await;
+        assert!(!should_quit);
+        let cmd = rx.try_recv().expect("Shift+M 应发送 PlayerCycleMode");
+        assert!(
+            matches!(cmd, AppCommand::PlayerCycleMode),
+            "Char('M')+SHIFT 应触发 PlayerCycleMode，实际 {cmd:?}"
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// 无修饰的 'q' 仍应退出（放行条件改动不得破坏原裸键行为）
+    #[tokio::test]
+    async fn plain_q_still_quits() {
+        let app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        let app = AppSnapshot::from_app(&app);
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        let should_quit = handle_key(&app, press_key(KeyCode::Char('q')), &tx).await;
+        assert!(should_quit);
+        assert!(matches!(rx.try_recv(), Ok(AppCommand::Quit)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// raw mode 下 Ctrl+C 送达为 Char('c')+CONTROL，QR 登录视图不应据此打开 cookie 输入框
+    #[tokio::test]
+    async fn ctrl_c_in_qr_login_does_not_open_cookie_input() {
+        // App::default() 即未登录 QR 登录页（cookie 输入框不可见）
+        let app = AppSnapshot::from_app(&App::default());
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        let should_quit = handle_key(
+            &app,
+            press_key_with_modifiers(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert!(!should_quit);
+        assert!(
+            rx.try_recv().is_err(),
+            "Ctrl+C 不应打开 cookie 输入框（LoginToggleCookieInput）"
+        );
+    }
+
+    /// Ctrl+M 不应误触菜单打开（默认 'm' → MenuOpen，但 CONTROL 组合不得进入裸键 resolve）
+    #[tokio::test]
+    async fn ctrl_m_does_not_open_menu() {
+        let app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        let app = AppSnapshot::from_app(&app);
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        let should_quit = handle_key(
+            &app,
+            press_key_with_modifiers(KeyCode::Char('m'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert!(!should_quit);
+        assert!(
+            rx.try_recv().is_err(),
+            "Ctrl+M 不应触发 MenuOpen 或任何命令"
+        );
+    }
+
+    /// 用户把 UiToggleHelp 重绑到 'h'（并解绑 '?'）后，帮助浮层内按 'h' 能关闭浮层，
+    /// 且已解绑的 '?' 不再产生命令
+    #[tokio::test]
+    async fn rebound_help_key_toggles_help_overlay() {
+        use crate::keybindings::KeyBindings;
+
+        let mut custom_bindings = KeyBindings::default();
+        custom_bindings.unbind_action(&KeyAction::UiToggleHelp);
+        custom_bindings.bind_key(KeyCode::Char('h'), KeyAction::UiToggleHelp);
+
+        let mut app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        app.keybindings = std::sync::Arc::new(custom_bindings);
+        app.help_visible = true;
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        // 重绑后的 'h' 在帮助浮层内仍能关闭浮层
+        let should_quit = handle_key(&snapshot, press_key(KeyCode::Char('h')), &tx).await;
+        assert!(!should_quit);
+        let cmd = rx.try_recv().expect("重绑后的 'h' 应发送 UiToggleHelp");
+        assert!(
+            matches!(cmd, AppCommand::UiToggleHelp),
+            "帮助浮层内按重绑键 'h' 应发送 UiToggleHelp，实际 {cmd:?}"
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
+
+        // 已解绑的 '?' 不再触发帮助切换
+        let should_quit = handle_key(&snapshot, press_key(KeyCode::Char('?')), &tx).await;
+        assert!(!should_quit);
+        assert!(rx.try_recv().is_err(), "解绑后的 '?' 不应发送 UiToggleHelp");
     }
 }
