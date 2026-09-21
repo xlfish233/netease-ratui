@@ -18,6 +18,9 @@ const FOOTER_HEIGHT: u16 = 3;
 const TOAST_HEIGHT: u16 = 3;
 const LEFT_WIDTH: u16 = 24;
 const CENTER_WIDTH: u16 = 58;
+/// 列表块上下边框总行数：视图 List 均带 `Block::default().borders(Borders::ALL)`，
+/// 面板高减去此值即列表可视行数。
+const LIST_BORDER_HEIGHT: u16 = 2;
 
 /// Double-click time window in milliseconds.
 const DOUBLE_CLICK_WINDOW_MS: u64 = 500;
@@ -187,29 +190,51 @@ async fn handle_mouse_with_canvas(
         return;
     }
 
+    // 左/中面板均占满 body 高，列表可视行数 = body 高 − 列表块上下边框
+    // （与 layout.rs split_canvas 的 body 高、视图 List 的 Borders::ALL 同源）
+    let list_visible_height =
+        ((body_end - body_start) as usize).saturating_sub(LIST_BORDER_HEIGHT as usize);
+
     // Determine which body panel was clicked
     if column < LEFT_WIDTH {
         // Left panel click
-        handle_left_panel_click(app, row - body_start, tx).await;
+        handle_left_panel_click(app, row - body_start, list_visible_height, tx).await;
     } else if column < LEFT_WIDTH + CENTER_WIDTH {
         // Center panel click
-        handle_center_panel_click(app, row - body_start, tx).await;
+        handle_center_panel_click(app, row - body_start, list_visible_height, tx).await;
     } else {
         // Right panel: no list click action, invalidate double-click
         DOUBLE_CLICK.with(|dc| dc.borrow_mut().invalidate());
     }
 }
 
+/// 复刻 ratatui List 渲染的滚动偏移公式（get_items_bounds）。
+/// 视图每帧新建 ListState（offset 从 0 起）、列表项均为单行、未设置 scroll_padding，
+/// 因此偏移是确定性的：
+/// - 选中项已在可视区内（selected + 1 <= visible_height）→ 不滚动，offset = 0；
+/// - 否则窗口下滑使选中项贴底 → offset = selected + 1 - visible_height；
+/// - 条目数不超过可视高 → 选中项必然在屏内 → offset = 0。
+/// selected 超出条目范围时按最后一项计（与视图 select 前的 clamp 一致）。
+fn visible_offset(selected: usize, item_count: usize, visible_height: usize) -> usize {
+    if item_count == 0 || visible_height == 0 {
+        return 0;
+    }
+    let selected = selected.min(item_count - 1);
+    (selected + 1).saturating_sub(visible_height)
+}
+
 /// Calculate list item index from a mouse row within a panel.
-/// Accounts for the border (top border = 1 row).
+/// Accounts for the border (top border = 1 row) and the list scroll offset
+/// (the top visible row may not be item 0 once the selection scrolled).
 /// Returns None if the row is outside the list content area.
-fn row_to_item_index(row_in_panel: u16, item_count: usize) -> Option<usize> {
+fn row_to_item_index(row_in_panel: u16, item_count: usize, offset: usize) -> Option<usize> {
     // Border offset: top border = 1 row
     let content_row = row_in_panel as usize;
     if content_row == 0 {
         return None; // Top border
     }
-    let index = content_row - 1; // Subtract top border
+    // Subtract top border, add scroll offset
+    let index = content_row - 1 + offset;
     if index < item_count {
         Some(index)
     } else {
@@ -217,12 +242,20 @@ fn row_to_item_index(row_in_panel: u16, item_count: usize) -> Option<usize> {
     }
 }
 
-async fn handle_left_panel_click(app: &AppSnapshot, row: u16, tx: &mpsc::Sender<AppCommand>) {
+async fn handle_left_panel_click(
+    app: &AppSnapshot,
+    row: u16,
+    visible_height: usize,
+    tx: &mpsc::Sender<AppCommand>,
+) {
     if app.view == View::Playlists
         && let AppViewSnapshot::Playlists(state) = &app.view_state
     {
         let count = state.playlists.len();
-        if let Some(index) = row_to_item_index(row, count) {
+        // 视图每帧新建 ListState，ratatui 会按选中项滚动窗口，
+        // 可见首行条目号 = visible_offset(...)，行号换算需加上该偏移
+        let offset = visible_offset(state.playlists_selected, count, visible_height);
+        if let Some(index) = row_to_item_index(row, count, offset) {
             let is_double =
                 DOUBLE_CLICK.with(|dc| dc.borrow_mut().check_and_update(Panel::Left, index));
             if is_double {
@@ -238,13 +271,21 @@ async fn handle_left_panel_click(app: &AppSnapshot, row: u16, tx: &mpsc::Sender<
     }
 }
 
-async fn handle_center_panel_click(app: &AppSnapshot, row: u16, tx: &mpsc::Sender<AppCommand>) {
+async fn handle_center_panel_click(
+    app: &AppSnapshot,
+    row: u16,
+    visible_height: usize,
+    tx: &mpsc::Sender<AppCommand>,
+) {
     match (&app.view, &app.view_state) {
         (View::Playlists, AppViewSnapshot::Playlists(state)) => {
             match state.playlist_mode {
                 PlaylistMode::Tracks => {
                     let count = state.playlist_tracks.len();
-                    if let Some(index) = row_to_item_index(row, count) {
+                    // 与左面板同理：行号换算加上 ratatui 的滚动偏移
+                    let offset =
+                        visible_offset(state.playlist_tracks_selected, count, visible_height);
+                    if let Some(index) = row_to_item_index(row, count, offset) {
                         let is_double = DOUBLE_CLICK
                             .with(|dc| dc.borrow_mut().check_and_update(Panel::Center, index));
                         if is_double {
@@ -264,7 +305,9 @@ async fn handle_center_panel_click(app: &AppSnapshot, row: u16, tx: &mpsc::Sende
         }
         (View::Search, AppViewSnapshot::Search(state)) => {
             let count = state.search_results.len();
-            if let Some(index) = row_to_item_index(row, count) {
+            // 与左面板同理：行号换算加上 ratatui 的滚动偏移
+            let offset = visible_offset(state.search_selected, count, visible_height);
+            if let Some(index) = row_to_item_index(row, count, offset) {
                 let is_double =
                     DOUBLE_CLICK.with(|dc| dc.borrow_mut().check_and_update(Panel::Center, index));
                 if is_double {
@@ -1549,5 +1592,155 @@ mod tests {
             rx.try_recv().is_err(),
             "Toast 显示时鼠标操作不应发送额外命令"
         );
+    }
+
+    // ==================== Scroll offset tests ====================
+
+    /// 偏移公式：选中项在屏内 → 0
+    #[test]
+    fn visible_offset_selected_on_screen_is_zero() {
+        assert_eq!(visible_offset(0, 20, 10), 0);
+        assert_eq!(
+            visible_offset(9, 20, 10),
+            0,
+            "selected=9 恰好贴底仍无需滚动"
+        );
+    }
+
+    /// 偏移公式：选中项超出可视高 → selected + 1 - height
+    #[test]
+    fn visible_offset_selected_below_screen_scrolls() {
+        assert_eq!(visible_offset(10, 20, 10), 1);
+        assert_eq!(visible_offset(15, 20, 10), 6);
+        assert_eq!(visible_offset(19, 20, 10), 10, "选中最后一项时偏移最大");
+    }
+
+    /// 偏移公式：条目不超过可视高 / 空列表 / 越界 selected → 0 或按最后一项计
+    #[test]
+    fn visible_offset_short_list_and_out_of_range() {
+        assert_eq!(visible_offset(0, 3, 10), 0, "短列表不滚动");
+        assert_eq!(visible_offset(2, 3, 10), 0);
+        assert_eq!(
+            visible_offset(25, 3, 10),
+            0,
+            "短列表越界 selected clamp 后仍为 0"
+        );
+        assert_eq!(visible_offset(0, 0, 10), 0, "空列表恒为 0");
+        assert_eq!(
+            visible_offset(25, 20, 10),
+            10,
+            "越界 selected 按最后一项计，与视图 select 前的 clamp 一致"
+        );
+    }
+
+    /// 列表滚动后点击顶部可见行应选中滚动偏移后的条目，而非第 0 条。
+    /// 画布高 21 → body 高 12 → 列表可视 10 行；20 条、selected=15 时
+    /// offset = 15 + 1 - 10 = 6，顶部可见行是条目 6。
+    #[tokio::test]
+    async fn click_scrolled_list_top_row_selects_offset_item() {
+        let mut app = App {
+            view: View::Search,
+            logged_in: true,
+            ..Default::default()
+        };
+        app.search_results = (0..20)
+            .map(|i| song(i, &format!("Song {i}"), "Artist"))
+            .collect();
+        app.search_selected = 15;
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+        let canvas = Rect {
+            x: 0,
+            y: 0,
+            width: MIN_CANVAS_WIDTH,
+            height: 21,
+        };
+        DOUBLE_CLICK.with(|dc| *dc.borrow_mut() = DoubleClickDetector::new());
+        // 顶部内容行（面板内 row 1）= canvas 内 HEADER_HEIGHT + 1
+        let mouse = make_mouse_event(LEFT_WIDTH + 10, HEADER_HEIGHT + 1, 0, 0);
+        handle_mouse_with_canvas(&snapshot, mouse, &canvas, &tx).await;
+
+        let cmd = rx.try_recv().expect("应发送 SearchMoveTo 命令");
+        assert!(
+            matches!(cmd, AppCommand::SearchMoveTo { index } if index == 6),
+            "滚动后点击顶部可见行应选中 index 6，实际收到 {:?}",
+            cmd
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// 短列表（3 条、selected=0）点击行为与旧实现一致：不加偏移，行号即条目号
+    #[tokio::test]
+    async fn click_short_list_ignores_offset() {
+        let mut app = App {
+            view: View::Search,
+            logged_in: true,
+            ..Default::default()
+        };
+        app.search_results = vec![
+            song(1, "Result A", "Artist A"),
+            song(2, "Result B", "Artist B"),
+            song(3, "Result C", "Artist C"),
+        ];
+        app.search_selected = 0;
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+        // 点击面板内 row 3（row 0 = 边框，row 1 = 条目 0）→ 应选中条目 2
+        let mouse = make_mouse_event(LEFT_WIDTH + 10, HEADER_HEIGHT + 3, 0, 0);
+        run_mouse(&snapshot, mouse, &tx).await;
+
+        let cmd = rx.try_recv().expect("应发送 SearchMoveTo 命令");
+        assert!(
+            matches!(cmd, AppCommand::SearchMoveTo { index } if index == 2),
+            "短列表点击行号应直接映射为条目号 index 2，实际收到 {:?}",
+            cmd
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// 左面板歌单列表同样加滚动偏移：选中项贴底后（生产画布恒为 29 行，
+    /// 列表可视 18 行）点击顶部可见行选中偏移后的歌单，双击打开同一歌单
+    #[tokio::test]
+    async fn double_click_scrolled_left_panel_opens_offset_playlist() {
+        let mut app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        app.playlists = (0..25)
+            .map(|i| Playlist {
+                id: i,
+                name: format!("歌单{i}"),
+                track_count: 10,
+                special_type: 0,
+            })
+            .collect();
+        // 25 条、可视 18 行、selected=24 贴底 → offset = 24 + 1 - 18 = 7
+        app.playlists_selected = 24;
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+        reset_dc();
+        // 顶部内容行（面板内 row 1）= canvas 内 HEADER_HEIGHT + 1
+        let mouse1 = make_mouse_event(5, HEADER_HEIGHT + 1, 0, 0);
+        run_mouse_keep_dc(&snapshot, mouse1, &tx).await;
+        let cmd = rx.try_recv().expect("第一次点击应发送选中命令");
+        assert!(
+            matches!(cmd, AppCommand::PlaylistsMoveTo { index } if index == 7),
+            "滚动后点击顶部可见行应选中歌单 index 7，实际收到 {:?}",
+            cmd
+        );
+
+        let mouse2 = make_mouse_event(5, HEADER_HEIGHT + 1, 0, 0);
+        run_mouse_keep_dc(&snapshot, mouse2, &tx).await;
+        let cmd = rx.try_recv().expect("双击应发送打开歌单命令");
+        assert!(
+            matches!(cmd, AppCommand::PlaylistsOpenSelected),
+            "双击顶部可见行应打开偏移后的歌单，实际收到 {:?}",
+            cmd
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
     }
 }
