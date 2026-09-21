@@ -143,14 +143,26 @@ pub struct AudioEventCtx<'a> {
 fn restore_pending_seek_if_possible(
     app: &mut App,
     effects: &mut CoreEffects,
+    now_playing_song_id: i64,
     stream_hint: &AudioStreamHint,
 ) -> Option<u64> {
-    let seek_ms = app.pending_seek_ms?;
+    let (pending_song_id, seek_ms) = app.pending_seek.take()?;
+    if pending_song_id != now_playing_song_id {
+        // 进度属于别的歌（切歌后残留），直接丢弃，绝不把旧进度打到新歌上
+        tracing::info!(
+            pending_song_id,
+            now_playing_song_id,
+            seek_ms,
+            "🎵 [PlayerAudio] 丢弃过期播放进度（歌曲已切换）"
+        );
+        return None;
+    }
     if !stream_hint.seekable {
+        // 暂不可拖动：保留进度，等 PlaybackHint 变为可拖动后再恢复
+        app.pending_seek = Some((pending_song_id, seek_ms));
         return None;
     }
 
-    let seek_ms = app.pending_seek_ms.take().unwrap_or(seek_ms);
     effects.send_audio_warn(
         AudioCommand::SeekToMs(seek_ms),
         "AudioWorker 通道已关闭：SeekToMs 发送失败",
@@ -195,7 +207,7 @@ pub async fn handle_audio_event(
             stream_hint,
         } => {
             // 保存待恢复的播放位置（在重置之前）
-            let seek_to = app.pending_seek_ms;
+            let seek_to = app.pending_seek;
 
             // 记录旧的播放进度
             let old_elapsed_ms = app.playback_elapsed_ms();
@@ -229,7 +241,8 @@ pub async fn handle_audio_event(
             );
 
             // 记录是否恢复了播放进度
-            let restored_seek_ms = restore_pending_seek_if_possible(app, effects, &stream_hint);
+            let restored_seek_ms =
+                restore_pending_seek_if_possible(app, effects, song_id, &stream_hint);
             if let Some(seek_ms) = restored_seek_ms {
                 tracing::info!("🎵 [PlayerAudio] 恢复播放进度: {}ms", seek_ms);
             }
@@ -239,7 +252,7 @@ pub async fn handle_audio_event(
                 old_elapsed_ms / 1000,
                 if let Some(seek_ms) = restored_seek_ms {
                     format!("恢复到 {}s", seek_ms / 1000)
-                } else if let Some(seek_ms) = seek_to {
+                } else if let Some((_, seek_ms)) = app.pending_seek {
                     format!("待缓存完成后恢复到 {}s", seek_ms / 1000)
                 } else {
                     "重置为 0s".to_string()
@@ -283,7 +296,7 @@ pub async fn handle_audio_event(
             } else {
                 format_playback_status(app.paused, Some(&hint))
             };
-            let _ = restore_pending_seek_if_possible(app, effects, &hint);
+            let _ = restore_pending_seek_if_possible(app, effects, song_id, &hint);
         }
         AudioEvent::Paused(p) => {
             tracing::info!(
@@ -354,10 +367,16 @@ pub async fn handle_audio_event(
                 "🎵 [PlayerAudio] 收到 NeedsReload 事件，重新加载音频"
             );
 
-            // 保存播放进度，用于重新加载后恢复
-            if current_elapsed_ms > 0 {
-                app.pending_seek_ms = Some(current_elapsed_ms);
-                tracing::info!("🎵 [PlayerAudio] 保存播放进度: {}ms", current_elapsed_ms);
+            // 保存播放进度，用于重新加载后恢复（携带歌曲 id，恢复时仅对同一首歌生效）
+            if current_elapsed_ms > 0
+                && let Some(song_id) = app.play_song_id
+            {
+                app.pending_seek = Some((song_id, current_elapsed_ms));
+                tracing::info!(
+                    "🎵 [PlayerAudio] 保存播放进度: {}ms (song_id={})",
+                    current_elapsed_ms,
+                    song_id
+                );
             }
 
             // 检查是否有有效的歌曲可以播放
@@ -573,7 +592,7 @@ mod tests {
 
         handle_audio_event(&mut app, AudioEvent::NeedsReload, &mut ctx, &mut effects).await;
 
-        assert_eq!(app.pending_seek_ms, Some(30_000));
+        assert_eq!(app.pending_seek, Some((42, 30_000)));
         assert!(
             ctx.request_tracker
                 .get_pending(&RequestKey::SongUrl)
@@ -582,6 +601,127 @@ mod tests {
         assert_eq!(
             ctx.song_request_titles.get(&42).map(String::as_str),
             Some("Paused Song - Artist")
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_pending_seek_for_other_song_is_discarded_on_now_playing() {
+        let mut app = crate::app::App {
+            // 歌 42 卡顿时残留的进度，切到歌 7（缓存文件，首个 hint 即可拖动）
+            pending_seek: Some((42, 90_000)),
+            ..Default::default()
+        };
+        let mut request_tracker = RequestTracker::<RequestKey>::new();
+        let mut song_request_titles = std::collections::HashMap::new();
+        let mut req_id = 1u64;
+        let mut next_song_cache = NextSongCacheManager::default();
+        let mut effects = CoreEffects::default();
+        let mut ctx = AudioEventCtx {
+            request_tracker: &mut request_tracker,
+            song_request_titles: &mut song_request_titles,
+            req_id: &mut req_id,
+            next_song_cache: &mut next_song_cache,
+        };
+
+        handle_audio_event(
+            &mut app,
+            AudioEvent::NowPlaying {
+                song_id: 7,
+                play_id: 9,
+                title: "Other Song".to_owned(),
+                duration_ms: Some(240_000),
+                stream_hint: AudioStreamHint::cached_file(Some(1024 * 1024)),
+            },
+            &mut ctx,
+            &mut effects,
+        )
+        .await;
+
+        // 过期进度被丢弃，新歌从头开播（播放进度未回拨到 90s）
+        assert_eq!(app.pending_seek, None);
+        assert!(
+            app.playback_elapsed_ms() < 1_000,
+            "新歌应从头开播，实际 elapsed={}ms",
+            app.playback_elapsed_ms()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_seek_restored_when_same_song_now_playing() {
+        let mut app = crate::app::App {
+            pending_seek: Some((7, 90_000)),
+            ..Default::default()
+        };
+        let mut request_tracker = RequestTracker::<RequestKey>::new();
+        let mut song_request_titles = std::collections::HashMap::new();
+        let mut req_id = 1u64;
+        let mut next_song_cache = NextSongCacheManager::default();
+        let mut effects = CoreEffects::default();
+        let mut ctx = AudioEventCtx {
+            request_tracker: &mut request_tracker,
+            song_request_titles: &mut song_request_titles,
+            req_id: &mut req_id,
+            next_song_cache: &mut next_song_cache,
+        };
+
+        handle_audio_event(
+            &mut app,
+            AudioEvent::NowPlaying {
+                song_id: 7,
+                play_id: 9,
+                title: "Same Song".to_owned(),
+                duration_ms: Some(240_000),
+                stream_hint: AudioStreamHint::cached_file(Some(1024 * 1024)),
+            },
+            &mut ctx,
+            &mut effects,
+        )
+        .await;
+
+        // 同一首歌：进度恢复到 90s（play_started_at 已回拨并发送 SeekToMs）
+        assert_eq!(app.pending_seek, None);
+        let elapsed = app.playback_elapsed_ms();
+        assert!(
+            (90_000..95_000).contains(&elapsed),
+            "应恢复到 90s 附近，实际 elapsed={}ms",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn no_pending_seek_starts_from_zero_on_now_playing() {
+        let mut app = crate::app::App::default();
+        let mut request_tracker = RequestTracker::<RequestKey>::new();
+        let mut song_request_titles = std::collections::HashMap::new();
+        let mut req_id = 1u64;
+        let mut next_song_cache = NextSongCacheManager::default();
+        let mut effects = CoreEffects::default();
+        let mut ctx = AudioEventCtx {
+            request_tracker: &mut request_tracker,
+            song_request_titles: &mut song_request_titles,
+            req_id: &mut req_id,
+            next_song_cache: &mut next_song_cache,
+        };
+
+        handle_audio_event(
+            &mut app,
+            AudioEvent::NowPlaying {
+                song_id: 7,
+                play_id: 9,
+                title: "Fresh Song".to_owned(),
+                duration_ms: Some(240_000),
+                stream_hint: AudioStreamHint::cached_file(Some(1024 * 1024)),
+            },
+            &mut ctx,
+            &mut effects,
+        )
+        .await;
+
+        assert_eq!(app.pending_seek, None);
+        assert!(
+            app.playback_elapsed_ms() < 1_000,
+            "无待恢复进度应从头开播，实际 elapsed={}ms",
+            app.playback_elapsed_ms()
         );
     }
 }

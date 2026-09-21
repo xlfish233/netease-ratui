@@ -35,6 +35,7 @@ pub fn reset_app_after_logout(app: &mut App) {
     app.play_paused_accum_ms = 0;
     app.play_id = None;
     app.play_song_id = None;
+    app.pending_seek = None;
     app.play_error_count = 0;
 
     app.lyrics_song_id = None;

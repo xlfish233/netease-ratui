@@ -240,7 +240,10 @@ pub struct App {
     pub play_stream_hint: Option<AudioStreamHint>,
     pub play_paused_at: Option<Instant>,
     pub play_paused_accum_ms: u64,
-    pub pending_seek_ms: Option<u64>,
+    /// 待恢复的播放进度 `(song_id, seek_ms)`：NeedsReload 时与歌曲 id 一起保存；
+    /// NowPlaying/PlaybackHint 消费时仅当 song_id 与正在开播的歌曲一致才应用，
+    /// 不一致直接丢弃，避免切歌后把旧进度打到新歌上
+    pub pending_seek: Option<(i64, u64)>,
     pub play_id: Option<u64>,
     pub play_queue: PlayQueue,
     pub play_mode: PlayMode,
@@ -308,7 +311,7 @@ impl Default for App {
             play_stream_hint: None,
             play_paused_at: None,
             play_paused_accum_ms: 0,
-            pending_seek_ms: None,
+            pending_seek: None,
             play_id: None,
             play_queue: PlayQueue::new(PlayMode::ListLoop),
             play_mode: PlayMode::ListLoop,
