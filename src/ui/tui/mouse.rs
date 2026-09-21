@@ -1,3 +1,5 @@
+use super::header::tab_title;
+use super::player_status::footer_progress_line;
 use super::utils::{canvas_rect, is_unauth_login_page};
 use crate::app::{AppSnapshot, AppViewSnapshot, PlaylistMode, View, tab_configs};
 use crate::messages::app::AppCommand;
@@ -114,6 +116,13 @@ async fn handle_mouse_with_canvas(
         return;
     }
 
+    // Menu overlay blocks all mouse events; swallowed clicks must not
+    // bridge a double-click across the menu either.
+    if app.menu_visible {
+        DOUBLE_CLICK.with(|dc| dc.borrow_mut().invalidate());
+        return;
+    }
+
     if mouse.column < canvas.x
         || mouse.row < canvas.y
         || mouse.column >= canvas.x + canvas.width
@@ -157,9 +166,11 @@ async fn handle_mouse_with_canvas(
     let footer_start = canvas.height.saturating_sub(FOOTER_HEIGHT);
     if row >= footer_start {
         DOUBLE_CLICK.with(|dc| dc.borrow_mut().invalidate());
-        // Progress bar seek: click anywhere in footer when playing
+        // Progress bar seek: footer 行与 canvas 同 x 起点，column 即 footer 行内列，
+        // 映射到渲染出的进度条格子区间上（与 draw_footer 共用同一几何计算）
         if app.player.can_seek() {
-            let ratio = column as f64 / canvas.width as f64;
+            let (_, bar_start, bar_end) = footer_progress_line(&app.player);
+            let ratio = seek_ratio(column, bar_start, bar_end);
             let target_ms = (ratio * app.player.play_total_ms.unwrap() as f64).round() as u64;
             let _ = tx
                 .send(AppCommand::PlayerSeekAbsoluteMs { ms: target_ms })
@@ -281,7 +292,9 @@ pub(super) fn calculate_tab_index(app: &AppSnapshot, column: u16) -> Option<usiz
     let mut x = 0u16;
 
     for (i, cfg) in configs.iter().enumerate() {
-        let title_width = cfg.title.width() as u16;
+        // 与 header.rs 渲染共用同一标题串（含 [FN] 后缀）量宽，
+        // 避免命中区间比可见 tab 窄导致的错位/死区
+        let title_width = tab_title(cfg.title, i).width() as u16;
         let divider_width = if i < configs.len() - 1 {
             DIVIDER_WIDTH
         } else {
@@ -302,6 +315,17 @@ pub(super) fn calculate_tab_index(app: &AppSnapshot, column: u16) -> Option<usiz
     }
 
     None
+}
+
+/// 将点击列映射到进度条格子区间 `[bar_start, bar_end)` 内的比例。
+/// 区间左侧（前缀区）clamp 到 0.0，区间右侧 clamp 到 1.0。
+fn seek_ratio(column: u16, bar_start: usize, bar_end: usize) -> f64 {
+    let span = bar_end.saturating_sub(bar_start);
+    if span == 0 {
+        return 0.0;
+    }
+    let pos = (column as isize - bar_start as isize).clamp(0, span as isize);
+    pos as f64 / span as f64
 }
 
 /// Calculate canvas-local coordinates for testing.
@@ -912,6 +936,7 @@ mod tests {
     // ==================== Progress bar seek tests ====================
 
     /// VAL-MOUSE-006: 点击进度条 1/4 位置 Seek 到对应位置
+    /// （点击列按渲染出的进度条区间换算，而非整行/整画布宽）
     #[tokio::test]
     async fn progress_bar_seek_quarter_position() {
         let mut app = App {
@@ -924,16 +949,16 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
 
-        // Click at 1/4 of canvas width in the footer row
-        let quarter_col = MIN_CANVAS_WIDTH / 4;
+        // Click at 1/4 of the progress bar span in the footer row
+        let (_, bar_start, bar_end) = footer_progress_line(&snapshot.player);
+        let quarter_col = (bar_start + (bar_end - bar_start) / 4) as u16;
         let footer_row = MIN_CANVAS_HEIGHT - FOOTER_HEIGHT;
         let mouse = make_mouse_event(quarter_col, footer_row, 0, 0);
         run_mouse(&snapshot, mouse, &tx).await;
 
         let cmd = rx.try_recv().expect("应发送 PlayerSeekAbsoluteMs 命令");
         if let AppCommand::PlayerSeekAbsoluteMs { ms } = cmd {
-            let expected =
-                (240_000.0 * (quarter_col as f64 / MIN_CANVAS_WIDTH as f64)).round() as u64;
+            let expected = (240_000.0f64 * 0.25).round() as u64;
             assert!(
                 (ms as i64 - expected as i64).unsigned_abs() <= 1000,
                 "seek 目标时间应 ≈ {expected}ms（±1000ms），实际 {ms}ms"
@@ -957,19 +982,82 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
 
-        // Click at 3/4 of canvas width in the footer row
-        let three_quarter_col = (MIN_CANVAS_WIDTH * 3) / 4;
+        // Click at 3/4 of the progress bar span in the footer row
+        let (_, bar_start, bar_end) = footer_progress_line(&snapshot.player);
+        let three_quarter_col = (bar_start + (bar_end - bar_start) * 3 / 4) as u16;
         let footer_row = MIN_CANVAS_HEIGHT - FOOTER_HEIGHT;
         let mouse = make_mouse_event(three_quarter_col, footer_row, 0, 0);
         run_mouse(&snapshot, mouse, &tx).await;
 
         let cmd = rx.try_recv().expect("应发送 PlayerSeekAbsoluteMs 命令");
         if let AppCommand::PlayerSeekAbsoluteMs { ms } = cmd {
-            let expected =
-                (240_000.0 * (three_quarter_col as f64 / MIN_CANVAS_WIDTH as f64)).round() as u64;
+            let expected = (240_000.0f64 * 0.75).round() as u64;
             assert!(
                 (ms as i64 - expected as i64).unsigned_abs() <= 1000,
                 "seek 目标时间应 ≈ {expected}ms（±1000ms），实际 {ms}ms"
+            );
+        } else {
+            panic!("期望 PlayerSeekAbsoluteMs，实际收到 {:?}", cmd);
+        }
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// 进度条映射数学：区间内按比例，区间外 clamp 到 0..1
+    #[test]
+    fn seek_ratio_maps_bar_span_proportionally() {
+        // 已知几何：前缀 52 列，'[' 在 col 52，格子区 [53, 77)（24 格），']' 在 col 77
+        let (bar_start, bar_end) = (53usize, 77usize);
+        assert!(
+            (seek_ratio(65, bar_start, bar_end) - 0.5).abs() < 1e-9,
+            "点条中点 ratio 应 ≈ 0.5"
+        );
+        assert_eq!(
+            seek_ratio(53, bar_start, bar_end),
+            0.0,
+            "点条左缘 ratio 应为 0"
+        );
+        assert_eq!(
+            seek_ratio(77, bar_start, bar_end),
+            1.0,
+            "点条右缘 ratio 应为 1"
+        );
+        assert_eq!(
+            seek_ratio(0, bar_start, bar_end),
+            0.0,
+            "点前缀区应 clamp 到 0"
+        );
+        assert_eq!(
+            seek_ratio(121, bar_start, bar_end),
+            1.0,
+            "点条右侧应 clamp 到 1"
+        );
+    }
+
+    /// 点击进度条中点应 seek 到歌曲中点（而非整画布宽比例）
+    #[tokio::test]
+    async fn progress_bar_seek_middle_of_bar() {
+        let mut app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        app.play_total_ms = Some(240_000);
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        let (_, bar_start, bar_end) = footer_progress_line(&snapshot.player);
+        let mid_col = (bar_start + (bar_end - bar_start) / 2) as u16;
+        let footer_row = MIN_CANVAS_HEIGHT - FOOTER_HEIGHT;
+        let mouse = make_mouse_event(mid_col, footer_row, 0, 0);
+        run_mouse(&snapshot, mouse, &tx).await;
+
+        let cmd = rx.try_recv().expect("应发送 PlayerSeekAbsoluteMs 命令");
+        if let AppCommand::PlayerSeekAbsoluteMs { ms } = cmd {
+            let expected = 120_000u64;
+            assert!(
+                (ms as i64 - expected as i64).unsigned_abs() <= 1000,
+                "点击进度条中点应 seek 到 ≈ {expected}ms（±1000ms），实际 {ms}ms"
             );
         } else {
             panic!("期望 PlayerSeekAbsoluteMs，实际收到 {:?}", cmd);
@@ -1183,7 +1271,8 @@ mod tests {
 
         // Click on row 0 (tabs row), at a tab position
         // Tab configs for logged_in: ["歌单", "搜索", "歌词", "设置"]
-        // Tab 0 "歌单" starts at col 0, padding_left(1) + "歌单"(2 chars) + padding_right(1) = cols 0-3
+        // Tab 0 渲染为 " 歌单[F1] "（"歌单[F1]" CJK 双宽共 8 列，含 padding 占 10 列），
+        // 占 col 0-9；col 10 为分隔符
         let mouse = make_mouse_event(1, 0, 0, 0);
         run_mouse(&snapshot, mouse, &tx).await;
 
@@ -1194,6 +1283,84 @@ mod tests {
             cmd
         );
         assert!(rx.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// VAL-MOUSE-014: tab 命中测试与渲染共用标题串（含 [FN] 后缀）
+    /// 旧实现只按 title 宽度量宽，可见 tab 中部大量列错位/死区
+    #[test]
+    fn tab_hit_test_uses_rendered_title_width() {
+        let app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        let snapshot = AppSnapshot::from_app(&app);
+
+        // 可见布局: " 歌单[F1] | 搜索[F2] | 歌词[F3] | 设置[F4] "
+        // tab0 占 col 0-9，分隔符 col 10，tab1 从 col 11 开始（占 col 11-20）
+        assert_eq!(
+            calculate_tab_index(&snapshot, 11),
+            Some(1),
+            "点可见第 2 个 tab 起始列应命中 index 1"
+        );
+        assert_eq!(
+            calculate_tab_index(&snapshot, 10),
+            None,
+            "点 tab0/tab1 之间的分隔符列应返回 None"
+        );
+        assert_eq!(
+            calculate_tab_index(&snapshot, 15),
+            Some(1),
+            "点可见第 2 个 tab 中部应命中 index 1（旧实现误判为 2）"
+        );
+        assert_eq!(
+            calculate_tab_index(&snapshot, 1),
+            Some(0),
+            "点 tab0 内部应命中 index 0"
+        );
+    }
+
+    /// 点击可见第 2 个 tab 起始列应发送 TabTo{index:1}（端到端）
+    #[tokio::test]
+    async fn tab_click_second_tab_sends_tabto() {
+        let app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        // tab1（" 搜索[F2] "）起始列 col 11
+        let mouse = make_mouse_event(11, 0, 0, 0);
+        run_mouse(&snapshot, mouse, &tx).await;
+
+        let cmd = rx.try_recv().expect("应发送 TabTo 命令");
+        assert!(
+            matches!(cmd, AppCommand::TabTo { index } if index == 1),
+            "期望 TabTo {{ index: 1 }}，实际收到 {:?}",
+            cmd
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
+    }
+
+    /// 点击 tab 之间的分隔符列不应发送命令
+    #[tokio::test]
+    async fn tab_click_divider_column_sends_nothing() {
+        let app = App {
+            view: View::Playlists,
+            logged_in: true,
+            ..Default::default()
+        };
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        let mouse = make_mouse_event(10, 0, 0, 0);
+        run_mouse(&snapshot, mouse, &tx).await;
+
+        assert!(rx.try_recv().is_err(), "点击分隔符列不应发送命令");
     }
 
     // ==================== Help dialog mouse blocking ====================
@@ -1232,6 +1399,84 @@ mod tests {
         run_mouse(&snapshot, footer_mouse, &tx).await;
 
         assert!(rx.try_recv().is_err(), "帮助弹窗可见时鼠标不应发送任何命令");
+    }
+
+    // ==================== Menu overlay mouse blocking ====================
+
+    /// VAL-MOUSE-015: 菜单浮层可见时鼠标不穿透（与帮助弹窗同型）
+    #[tokio::test]
+    async fn menu_visible_blocks_all_mouse_events() {
+        let mut app = App {
+            view: View::Playlists,
+            logged_in: true,
+            menu_visible: true,
+            ..Default::default()
+        };
+        app.play_total_ms = Some(240_000);
+        app.search_results = vec![song(1, "Song A", "Artist A")];
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        // Try left click on body
+        let click_mouse = make_mouse_event(LEFT_WIDTH + 10, HEADER_HEIGHT + 1, 0, 0);
+        run_mouse(&snapshot, click_mouse, &tx).await;
+
+        // Try scroll
+        let scroll_mouse = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: MIN_CANVAS_WIDTH / 2,
+            row: MIN_CANVAS_HEIGHT / 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        run_mouse(&snapshot, scroll_mouse, &tx).await;
+
+        // Try footer click
+        let footer_row = MIN_CANVAS_HEIGHT - FOOTER_HEIGHT;
+        let footer_mouse = make_mouse_event(MIN_CANVAS_WIDTH / 2, footer_row, 0, 0);
+        run_mouse(&snapshot, footer_mouse, &tx).await;
+
+        assert!(rx.try_recv().is_err(), "菜单浮层可见时鼠标不应发送任何命令");
+    }
+
+    /// 菜单浮层吞掉的点击要失效双击状态：
+    /// 菜单前后的两次单击不得被拼成双击（否则误触播放/打开）
+    #[tokio::test]
+    async fn menu_swallowed_click_breaks_double_click_chain() {
+        reset_dc();
+
+        let mut app = App {
+            view: View::Search,
+            logged_in: true,
+            ..Default::default()
+        };
+        app.search_results = vec![song(1, "Result A", "Artist A")];
+        let snapshot = AppSnapshot::from_app(&app);
+
+        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
+
+        // 菜单打开前：单击 item 0（记录双击状态）
+        let click = make_mouse_event(LEFT_WIDTH + 10, HEADER_HEIGHT + 1, 0, 0);
+        run_mouse_keep_dc(&snapshot, click, &tx).await;
+        let cmd = rx.try_recv().expect("第一次点击应发送选中命令");
+        assert!(matches!(cmd, AppCommand::SearchMoveTo { index: 0 }));
+
+        // 菜单打开：同一位置点击被浮层吞掉
+        let mut menu_app = app.clone();
+        menu_app.menu_visible = true;
+        let menu_snapshot = AppSnapshot::from_app(&menu_app);
+        run_mouse_keep_dc(&menu_snapshot, click, &tx).await;
+        assert!(rx.try_recv().is_err(), "菜单浮层期间点击不应发送命令");
+
+        // 菜单关闭：再点同一项应是普通单击选中，而非双击播放
+        run_mouse_keep_dc(&snapshot, click, &tx).await;
+        let cmd = rx.try_recv().expect("菜单关闭后点击应发送选中命令");
+        assert!(
+            matches!(cmd, AppCommand::SearchMoveTo { index: 0 }),
+            "菜单期间的点击不应把前后两次单击拼成双击，实际收到 {:?}",
+            cmd
+        );
+        assert!(rx.try_recv().is_err(), "不应发送其他命令");
     }
 
     // ==================== Canvas outside mouse ignore ====================

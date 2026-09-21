@@ -7,12 +7,18 @@ use ratatui::{
     widgets::{Paragraph, Tabs},
 };
 
+/// Tab 标题（如「歌单[F1]」）。
+/// 渲染与鼠标命中测试共用，保证两处对 tab 可见宽度的计算一致。
+pub(super) fn tab_title(title: &str, index: usize) -> String {
+    format!("{title}[F{}]", index + 1)
+}
+
 pub(super) fn draw_header(f: &mut Frame, layout: &HeaderLayout, app: &AppSnapshot) {
     let configs = tab_configs(app.logged_in);
     let titles: Vec<Line> = configs
         .iter()
         .enumerate()
-        .map(|(i, c)| Line::from(format!("{}[F{}]", c.title, i + 1)))
+        .map(|(i, c)| Line::from(tab_title(c.title, i)))
         .collect();
     let selected = tab_index_for_view(app.view, app.logged_in).unwrap_or(0);
 
