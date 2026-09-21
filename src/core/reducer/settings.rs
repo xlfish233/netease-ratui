@@ -103,8 +103,15 @@ pub async fn handle_ui(
             match settings_handlers::handle_settings_activate_command(&mut state.app, effects).await
             {
                 Some(true) => return UiAction::Handled,
+                // Some(false) 仅表示设置页选中「退出登录」，委托本层执行登出
                 Some(false) => {}
-                None => {}
+                // None：非 Settings 视图，未处理，交由级联后续 handler
+                None => return UiAction::NotHandled,
+            }
+
+            // 双保险：退出登录只应在 Settings 视图下触发
+            if state.app.view != View::Settings {
+                return UiAction::NotHandled;
             }
 
             if !state.app.logged_in {
@@ -219,5 +226,95 @@ mod tests {
                 }
             )
         }));
+    }
+
+    #[tokio::test]
+    async fn settings_activate_outside_settings_view_does_not_logout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = CoreState::new(dir.path());
+        let mut effects = crate::core::effects::CoreEffects::default();
+
+        // 在非 Settings 视图（如 Search）下触发 SettingsActivate
+        state.app.view = View::Search;
+        state.app.logged_in = true;
+        state.song_request_titles.insert(7, "song-7".to_owned());
+
+        let outcome = handle_ui(
+            &AppCommand::SettingsActivate,
+            &mut state,
+            &mut effects,
+            dir.path(),
+        )
+        .await;
+
+        // 未处理，且不产生任何登出副作用
+        assert!(matches!(outcome, UiAction::NotHandled));
+        assert!(!effects.actions.iter().any(|effect| {
+            matches!(
+                effect,
+                CoreEffect::SendAudio {
+                    cmd: AudioCommand::Stop,
+                    ..
+                }
+            )
+        }));
+        assert!(!effects.actions.iter().any(|effect| {
+            matches!(
+                effect,
+                CoreEffect::SendNeteaseHi {
+                    cmd: crate::netease::actor::NeteaseCommand::LogoutLocal { .. },
+                    ..
+                }
+            )
+        }));
+        // 状态未被重置
+        assert!(state.app.logged_in);
+        assert!(state.song_request_titles.contains_key(&7));
+    }
+
+    #[tokio::test]
+    async fn settings_activate_logout_item_still_logs_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = CoreState::new(dir.path());
+        let mut effects = crate::core::effects::CoreEffects::default();
+
+        // Settings 视图下选中「退出登录」项（账号分组第 1 项）
+        state.app.view = View::Settings;
+        state.app.settings_group_selected = 3;
+        state.app.settings_selected = 0;
+        state.app.logged_in = true;
+
+        let outcome = handle_ui(
+            &AppCommand::SettingsActivate,
+            &mut state,
+            &mut effects,
+            dir.path(),
+        )
+        .await;
+
+        assert!(matches!(outcome, UiAction::Handled));
+        assert!(effects.actions.iter().any(|effect| {
+            matches!(
+                effect,
+                CoreEffect::SendNeteaseHi {
+                    cmd: crate::netease::actor::NeteaseCommand::LogoutLocal { .. },
+                    ..
+                }
+            )
+        }));
+        assert!(effects.actions.iter().any(|effect| {
+            matches!(
+                effect,
+                CoreEffect::SendAudio {
+                    cmd: AudioCommand::Stop,
+                    ..
+                }
+            )
+        }));
+        assert!(!state.app.logged_in);
+        assert_eq!(
+            state.app.login_status,
+            "已退出登录（已清理本地cookie），按 l 重新登录"
+        );
     }
 }

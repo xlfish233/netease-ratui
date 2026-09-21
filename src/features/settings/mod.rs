@@ -147,13 +147,14 @@ pub async fn handle_settings_command(
 }
 
 /// 处理设置激活命令（SettingsActivate）
-/// 返回 Some(true) 表示已处理且应 continue，Some(false) 表示未处理
+/// 返回 Some(true) 表示已处理；Some(false) 表示选中「退出登录」，委托调用方执行登出；
+/// None 表示当前不在 Settings 视图，命令未处理，交由级联后续 handler
 pub async fn handle_settings_activate_command(
     app: &mut App,
     effects: &mut CoreEffects,
 ) -> Option<bool> {
     if !matches!(app.view, crate::app::View::Settings) {
-        return Some(false);
+        return None;
     }
 
     if is_clear_cache_selected(app) {

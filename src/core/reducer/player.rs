@@ -60,48 +60,31 @@ pub async fn handle_netease_event(
             // 清理该歌曲的请求标题（如果有）
             state.song_request_titles.remove(id);
 
-            // 连续不可播放守卫：跳满一整圈仍无一可用（列表/单曲循环/随机模式下
-            // 自动跳过会无限循环请求），停止播放而不是发起下一轮请求风暴
-            state.app.consecutive_unavailable = state.app.consecutive_unavailable.saturating_add(1);
-            let queue_len = state.app.play_queue.songs().len();
-            if queue_len > 0 && state.app.consecutive_unavailable as usize >= queue_len {
-                tracing::warn!(
-                    song_id = id,
-                    consecutive = state.app.consecutive_unavailable,
-                    "队列中歌曲均不可播放，停止自动跳过"
-                );
-                state.app.play_status = "列表歌曲均不可播放".to_owned();
-                state.app.consecutive_unavailable = 0;
-                state.app.play_queue.clear_cursor();
-                effects
-                    .send_audio_warn(AudioCommand::Stop, "AudioWorker 通道已关闭：Stop 发送失败");
-                effects.emit_state(&state.app);
+            skip_unavailable_to_next(state, effects).await;
+            true
+        }
+        NeteaseEvent::Error { req_id, error } => {
+            // 预缓存请求失败：清掉 pending 以允许后续重试
+            if state.next_song_cache.on_error(*req_id) {
+                tracing::warn!(req_id, "预缓存失败: {}", error);
                 return true;
             }
 
-            // 单曲循环下 next_index 会原地重复同一首不可播歌曲，先按列表顺序跳过一次
-            if matches!(state.app.play_mode, crate::app::PlayMode::SingleLoop) {
-                state.app.play_queue.advance_cursor_wrapping();
+            // 只拦截当前有效的播放链接请求；其余错误（登录/搜索/预加载等）
+            // 返回 false，交由级联后续 handler 处理
+            if !state.request_tracker.accept(&RequestKey::SongUrl, *req_id) {
+                return false;
             }
 
-            // 自动播放下一首
-            let ctx = player::audio::AudioEventCtx {
-                request_tracker: &mut state.request_tracker,
-                song_request_titles: &mut state.song_request_titles,
-                req_id: &mut state.req_id,
-                next_song_cache: &mut state.next_song_cache,
-            };
-            player::playback::play_next(
-                &mut state.app,
-                ctx.request_tracker,
-                ctx.song_request_titles,
-                ctx.req_id,
-                ctx.next_song_cache,
-                effects,
-            )
-            .await;
+            // 获取播放链接失败（如网络错误）：与无可用链接一致自动跳过，
+            // 否则 play_status 会永久停留在「获取播放链接中」
+            tracing::warn!(req_id, err = %error, "获取播放链接失败，自动跳转到下一首");
+            state.app.play_status = "获取链接失败，自动跳过...".to_owned();
 
-            effects.emit_state(&state.app);
+            // 错误事件不携带歌曲 ID，清空请求标题表（每次发请求前都会整体重建）
+            state.song_request_titles.clear();
+
+            skip_unavailable_to_next(state, effects).await;
             true
         }
         NeteaseEvent::SongUrl { req_id, song_url } => {
@@ -143,6 +126,51 @@ pub async fn handle_netease_event(
         }
         _ => false,
     }
+}
+
+/// SongUrlUnavailable / 获取链接失败后共用的自动跳过逻辑：
+/// 连续不可播计数守卫（列表播满一圈则停止）→ 单曲循环先顺序推进 → 请求下一首。
+async fn skip_unavailable_to_next(state: &mut CoreState, effects: &mut CoreEffects) {
+    // 连续不可播放守卫：跳满一整圈仍无一可用（列表/单曲循环/随机模式下
+    // 自动跳过会无限循环请求），停止播放而不是发起下一轮请求风暴
+    state.app.consecutive_unavailable = state.app.consecutive_unavailable.saturating_add(1);
+    let queue_len = state.app.play_queue.songs().len();
+    if queue_len > 0 && state.app.consecutive_unavailable as usize >= queue_len {
+        tracing::warn!(
+            consecutive = state.app.consecutive_unavailable,
+            "队列中歌曲均不可播放，停止自动跳过"
+        );
+        state.app.play_status = "列表歌曲均不可播放".to_owned();
+        state.app.consecutive_unavailable = 0;
+        state.app.play_queue.clear_cursor();
+        effects.send_audio_warn(AudioCommand::Stop, "AudioWorker 通道已关闭：Stop 发送失败");
+        effects.emit_state(&state.app);
+        return;
+    }
+
+    // 单曲循环下 next_index 会原地重复同一首不可播歌曲，先按列表顺序跳过一次
+    if matches!(state.app.play_mode, crate::app::PlayMode::SingleLoop) {
+        state.app.play_queue.advance_cursor_wrapping();
+    }
+
+    // 自动播放下一首
+    let ctx = player::audio::AudioEventCtx {
+        request_tracker: &mut state.request_tracker,
+        song_request_titles: &mut state.song_request_titles,
+        req_id: &mut state.req_id,
+        next_song_cache: &mut state.next_song_cache,
+    };
+    player::playback::play_next(
+        &mut state.app,
+        ctx.request_tracker,
+        ctx.song_request_titles,
+        ctx.req_id,
+        ctx.next_song_cache,
+        effects,
+    )
+    .await;
+
+    effects.emit_state(&state.app);
 }
 
 pub async fn handle_audio_event(evt: AudioEvent, state: &mut CoreState, effects: &mut CoreEffects) {
@@ -392,5 +420,194 @@ mod tests {
         // 不应原地重复请求第 1 首，而是顺序跳过到第 2 首
         assert!(extract_song_url_req(&effects, 2).is_some());
         assert!(extract_song_url_req(&effects, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn song_url_error_skips_to_next_song() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = CoreState::new(dir.path());
+        let mut effects = crate::core::effects::CoreEffects::default();
+
+        // 3 首歌的队列，第 1 首获取链接失败
+        state
+            .app
+            .play_queue
+            .set_songs(vec![song(1), song(2), song(3)], Some(0));
+        let req1 = 101;
+        state.request_tracker.issue(RequestKey::SongUrl, || req1);
+        state.song_request_titles.insert(1, "song-1".to_owned());
+
+        let handled = handle_netease_event(
+            &NeteaseEvent::Error {
+                req_id: req1,
+                error: crate::error::MessageError::other("网络错误"),
+            },
+            &mut state,
+            &mut effects,
+        )
+        .await;
+
+        assert!(handled);
+        // 失败歌曲的请求标题被清理，不再泄漏
+        assert!(!state.song_request_titles.contains_key(&1));
+        // 发出下一首的 SongUrl 请求，而不是停在「获取播放链接中」
+        assert!(extract_song_url_req(&effects, 2).is_some());
+        // 跳过后 request_play_at_index 会把状态覆写为拉取下一首的提示
+        assert_eq!(state.app.play_status, "获取播放链接中: song-2 - artist");
+    }
+
+    #[tokio::test]
+    async fn song_url_error_full_cycle_stops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = CoreState::new(dir.path());
+        let mut effects = crate::core::effects::CoreEffects::default();
+
+        // 2 首歌均获取链接失败 → 连续失败数达到队列长度 → 停止
+        state
+            .app
+            .play_queue
+            .set_songs(vec![song(1), song(2)], Some(0));
+        let req1 = 201;
+        state.request_tracker.issue(RequestKey::SongUrl, || req1);
+        state.song_request_titles.insert(1, "song-1".to_owned());
+        assert!(
+            handle_netease_event(
+                &NeteaseEvent::Error {
+                    req_id: req1,
+                    error: crate::error::MessageError::other("超时"),
+                },
+                &mut state,
+                &mut effects
+            )
+            .await
+        );
+        // 跳过时 request_play_at_index 会插入第 2 首的标题并发起请求
+        let req2 = extract_song_url_req(&effects, 2).expect("应请求第 2 首");
+
+        let before = effects.actions.len();
+        assert!(
+            handle_netease_event(
+                &NeteaseEvent::Error {
+                    req_id: req2,
+                    error: crate::error::MessageError::other("超时"),
+                },
+                &mut state,
+                &mut effects
+            )
+            .await
+        );
+        assert_eq!(state.app.play_status, "列表歌曲均不可播放");
+        assert!(state.app.play_queue.current_index().is_none());
+        assert_eq!(state.app.consecutive_unavailable, 0);
+        // 请求标题表清空，不再泄漏
+        assert!(state.song_request_titles.is_empty());
+        assert!(effects.actions.iter().skip(before).any(|effect| {
+            matches!(
+                effect,
+                CoreEffect::SendAudio {
+                    cmd: AudioCommand::Stop,
+                    ..
+                }
+            )
+        }));
+        // 停止后不再发起新的 SongUrl 请求
+        assert!(
+            !effects
+                .actions
+                .iter()
+                .skip(before)
+                .any(|effect| matches!(effect, CoreEffect::SendNeteaseHi { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn non_song_url_error_falls_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = CoreState::new(dir.path());
+        let mut effects = crate::core::effects::CoreEffects::default();
+
+        // 两次 issue 后 req_id=1 已过期；999 从未发起
+        state.request_tracker.issue(RequestKey::SongUrl, || 1);
+        state.request_tracker.issue(RequestKey::SongUrl, || 2);
+        state.song_request_titles.insert(1, "song-1".to_owned());
+        state.app.play_status = "获取播放链接中: song-1 - artist".to_owned();
+
+        // 过期的 SongUrl 错误 → 返回 false 交给级联后续 handler
+        assert!(
+            !handle_netease_event(
+                &NeteaseEvent::Error {
+                    req_id: 1,
+                    error: crate::error::MessageError::other("过期"),
+                },
+                &mut state,
+                &mut effects
+            )
+            .await
+        );
+        // 非 SongUrl 请求的错误 → 返回 false
+        assert!(
+            !handle_netease_event(
+                &NeteaseEvent::Error {
+                    req_id: 999,
+                    error: crate::error::MessageError::other("搜索失败"),
+                },
+                &mut state,
+                &mut effects
+            )
+            .await
+        );
+        // 状态未被改动
+        assert_eq!(state.app.play_status, "获取播放链接中: song-1 - artist");
+        assert!(state.song_request_titles.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn prefetch_song_url_error_is_silently_handled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = CoreState::new(dir.path());
+        let mut effects = crate::core::effects::CoreEffects::default();
+
+        state
+            .app
+            .play_queue
+            .set_songs(vec![song(1), song(2)], Some(0));
+        state
+            .next_song_cache
+            .prefetch_next(&state.app, &mut effects, &mut state.req_id)
+            .await;
+        let prefetch_req = effects
+            .actions
+            .iter()
+            .find_map(|effect| match effect {
+                CoreEffect::SendNeteaseLo {
+                    cmd: crate::netease::actor::NeteaseCommand::SongUrl { req_id, .. },
+                    ..
+                } => Some(*req_id),
+                _ => None,
+            })
+            .expect("应发出预缓存请求");
+
+        let handled = handle_netease_event(
+            &NeteaseEvent::Error {
+                req_id: prefetch_req,
+                error: crate::error::MessageError::other("网络错误"),
+            },
+            &mut state,
+            &mut effects,
+        )
+        .await;
+
+        // 预缓存失败被静默处理：不跳歌、不停播
+        assert!(handled);
+        assert_eq!(state.app.play_queue.current_index(), Some(0));
+        assert!(!effects.actions.iter().any(|effect| {
+            matches!(
+                effect,
+                CoreEffect::SendAudio {
+                    cmd: AudioCommand::Stop,
+                    ..
+                }
+            )
+        }));
     }
 }
