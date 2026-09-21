@@ -23,8 +23,7 @@ pub enum NeteaseError {
     #[error("Cookie 验证失败: {0}")]
     CookieValidationFailed(String),
 
-    /// API 返回业务错误
-    #[allow(dead_code)]
+    /// API 返回业务错误（如 code=-460 反作弊、301 未登录等）
     #[error("API 返回错误: code={code}, msg={msg}")]
     Api { code: i32, msg: String },
 
@@ -66,10 +65,17 @@ impl NeteaseError {
     /// 判断是否是认证错误
     #[allow(dead_code)]
     pub fn is_auth_error(&self) -> bool {
-        matches!(
-            self,
-            NeteaseError::CookieValidationFailed(_) | NeteaseError::Api { code: -100, .. }
-        )
+        matches!(self, NeteaseError::CookieValidationFailed(_))
+            || matches!(
+                self,
+                NeteaseError::Api { code, .. } if Self::is_auth_code(*code)
+            )
+    }
+
+    /// 鉴权类业务错误码：服务器明确判定「未登录/需要登录」，凭证应视为无效。
+    /// 注意 -460（网络频繁）等风控码不在此列——它们是瞬时失败，不应删除登录态。
+    pub fn is_auth_code(code: i32) -> bool {
+        matches!(code, -100 | 301)
     }
 
     /// 判断是否是可重试的错误
@@ -82,6 +88,17 @@ impl NeteaseError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_auth_code() {
+        // 鉴权类：服务器明确判定未登录
+        assert!(NeteaseError::is_auth_code(-100));
+        assert!(NeteaseError::is_auth_code(301));
+        // 风控/业务错误：不是鉴权失败
+        assert!(!NeteaseError::is_auth_code(-460));
+        assert!(!NeteaseError::is_auth_code(400));
+        assert!(!NeteaseError::is_auth_code(200));
+    }
 
     #[test]
     fn test_netease_error_display() {

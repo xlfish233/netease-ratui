@@ -201,7 +201,91 @@ pub fn generate_chain_id(cookies: &HashMap<String, String>) -> String {
 pub fn update_cookies(cookies: &mut HashMap<String, String>, set_cookie_headers: &[String]) {
     for sc in set_cookie_headers {
         if let Ok(c) = cookie::Cookie::parse(sc.to_owned()) {
-            cookies.insert(c.name().to_owned(), c.value().to_owned());
+            // 空值或 Expires 已过期的 Set-Cookie 是服务端的删除指令：
+            // 从 map 移除该键，而不是存成空值（否则 MUSIC_U=; 会被误判为已登录）
+            let expired = c
+                .expires_datetime()
+                .is_some_and(|t| t <= cookie::time::OffsetDateTime::now_utc());
+            if c.value().trim().is_empty() || expired {
+                cookies.remove(c.name());
+            } else {
+                cookies.insert(c.name().to_owned(), c.value().to_owned());
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jar(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .copied()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn update_cookies_inserts_normal_value() {
+        let mut cookies = jar(&[("__csrf", "old")]);
+        update_cookies(
+            &mut cookies,
+            &["NMTID=abc123; Path=/; Max-Age=31536000".to_owned()],
+        );
+        assert_eq!(cookies.get("NMTID").map(String::as_str), Some("abc123"));
+        assert_eq!(cookies.get("__csrf").map(String::as_str), Some("old"));
+    }
+
+    #[test]
+    fn update_cookies_future_expiry_inserts() {
+        let mut cookies = HashMap::new();
+        update_cookies(
+            &mut cookies,
+            &["MUSIC_U=valid; Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT".to_owned()],
+        );
+        assert_eq!(cookies.get("MUSIC_U").map(String::as_str), Some("valid"));
+    }
+
+    #[test]
+    fn update_cookies_empty_value_removes_existing_key() {
+        let mut cookies = jar(&[("MUSIC_U", "valid-token"), ("os", "pc")]);
+        update_cookies(
+            &mut cookies,
+            &["MUSIC_U=; Path=/; Domain=.music.163.com".to_owned()],
+        );
+        assert!(
+            !cookies.contains_key("MUSIC_U"),
+            "空值 Set-Cookie 应删除该键"
+        );
+        assert_eq!(cookies.get("os").map(String::as_str), Some("pc"));
+    }
+
+    #[test]
+    fn update_cookies_past_expiry_removes_existing_key() {
+        let mut cookies = jar(&[("MUSIC_U", "stale-token")]);
+        update_cookies(
+            &mut cookies,
+            &["MUSIC_U=whatever; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_owned()],
+        );
+        assert!(
+            !cookies.contains_key("MUSIC_U"),
+            "已过期的 Set-Cookie 应删除该键"
+        );
+    }
+
+    #[test]
+    fn update_cookies_deletion_of_absent_key_stays_absent() {
+        let mut cookies = HashMap::new();
+        update_cookies(&mut cookies, &["MUSIC_U=; Path=/".to_owned()]);
+        assert!(!cookies.contains_key("MUSIC_U"));
+    }
+
+    #[test]
+    fn update_cookies_session_cookie_without_expiry_inserts() {
+        let mut cookies = HashMap::new();
+        update_cookies(&mut cookies, &["__csrf=tok123; Path=/".to_owned()]);
+        assert_eq!(cookies.get("__csrf").map(String::as_str), Some("tok123"));
     }
 }

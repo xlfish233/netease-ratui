@@ -60,7 +60,10 @@ impl NeteaseClient {
     // ========== Auth Methods ==========
 
     pub fn is_logged_in(&self) -> bool {
-        self.state.cookies.contains_key("MUSIC_U")
+        self.state
+            .cookies
+            .get("MUSIC_U")
+            .is_some_and(|v| !v.trim().is_empty())
     }
 
     #[allow(dead_code)]
@@ -156,13 +159,22 @@ impl NeteaseClient {
                     nickname: profile.nickname,
                 })
             }
-            Err(e) => {
-                self.state.cookies.remove("MUSIC_U");
-                self.save_state()?;
-                Err(NeteaseError::CookieValidationFailed(format!(
-                    "Cookie 验证失败: {e}"
-                )))
-            }
+            Err(e) => match classify_validation_failure(&e) {
+                ValidationFailure::Auth => {
+                    self.state.cookies.remove("MUSIC_U");
+                    self.save_state()?;
+                    Err(NeteaseError::CookieValidationFailed(format!(
+                        "Cookie 验证失败: {e}"
+                    )))
+                }
+                ValidationFailure::Transient => {
+                    // 网络抖动等瞬时故障：不能证明 cookie 无效，保留 MUSIC_U，
+                    // 提示「稍后自动重试」而非误导用户重新登录
+                    Err(NeteaseError::CookieValidationFailed(format!(
+                        "网络异常，登录状态已保留，稍后自动重试（{e}）"
+                    )))
+                }
+            },
         }
     }
 
@@ -356,7 +368,7 @@ impl NeteaseClient {
                         NeteaseError::BadHeader(format!("Cookie(header cookie): {e}"))
                     })?,
                 );
-                return self.send(url, headers, form).await;
+                return self.send(url, uri, headers, form).await;
             }
         };
 
@@ -365,12 +377,13 @@ impl NeteaseClient {
             HeaderValue::from_str(&cookie_obj_to_string(&cookie))
                 .map_err(|e| NeteaseError::BadHeader(format!("Cookie: {e}")))?,
         );
-        self.send(url, headers, form).await
+        self.send(url, uri, headers, form).await
     }
 
     async fn send(
         &mut self,
         url: String,
+        uri: &str,
         headers: HeaderMap,
         form: Vec<(&'static str, String)>,
     ) -> Result<Value, NeteaseError> {
@@ -401,6 +414,13 @@ impl NeteaseClient {
             }
         };
 
+        if !resp.status().is_success() {
+            return Err(NeteaseError::Api {
+                code: resp.status().as_u16() as i32,
+                msg: format!("HTTP {}", resp.status()),
+            });
+        }
+
         let set_cookies = resp
             .headers()
             .get_all(SET_COOKIE)
@@ -415,7 +435,77 @@ impl NeteaseClient {
         update_cookies(&mut self.state.cookies, &set_cookies);
         self.save_state()?;
 
+        // 业务码校验：HTTP 200 但 body 携带错误码（如 -460 反作弊、301 未登录）时
+        // 不能当成功解析，否则会得到「搜索无结果/歌单为空」的假象
+        if let Some(code) = body_api_code(&body)
+            && !is_acceptable_api_code(uri, Some(code))
+        {
+            return Err(NeteaseError::Api {
+                code: code as i32,
+                msg: api_error_message(&body),
+            });
+        }
+
         Ok(body)
+    }
+}
+
+// ========== API 业务码校验（纯函数，便于单测） ==========
+
+/// API 响应 body 顶层携带的业务码；非 object、无 code 字段或非整数时返回 None
+fn body_api_code(body: &Value) -> Option<i64> {
+    body.as_object()?.get("code")?.as_i64()
+}
+
+/// 二维码轮询端点：800(已过期)/801(待扫码)/802(已扫码待确认)/803(确认登录)
+/// 都是合法的轮询状态码，不能按错误处理
+fn is_qr_check_uri(uri: &str) -> bool {
+    uri.contains("/api/login/qrcode/client/login")
+}
+
+/// 判断 API 业务码是否放行：
+/// - 200 或 body 无 code 字段 → 放行
+/// - 二维码轮询端点的 800-803（轮询状态码）→ 放行
+/// - 其余（如 -460 反作弊、301 未登录、400 参数错误）→ 拒绝
+fn is_acceptable_api_code(uri: &str, code: Option<i64>) -> bool {
+    match code {
+        None => true,
+        Some(200) => true,
+        Some(c) => is_qr_check_uri(uri) && (800..=803).contains(&c),
+    }
+}
+
+/// 提取 API 错误响应中的人类可读信息（NetEase 错误体用 msg 或 message 字段）
+fn api_error_message(body: &Value) -> String {
+    ["msg", "message"]
+        .iter()
+        .find_map(|k| body.get(k).and_then(Value::as_str))
+        .unwrap_or("未知错误")
+        .to_owned()
+}
+
+/// user_account() 验证失败的分类：决定删除还是保留 MUSIC_U
+enum ValidationFailure {
+    /// 认证形失败：服务器明确拒绝该 cookie → 删除 MUSIC_U
+    Auth,
+    /// 瞬时失败（网络/超时/风控）：cookie 可能仍有效 → 保留 MUSIC_U 待重试
+    Transient,
+}
+
+/// 把 user_account() 的失败分类为「认证形」或「瞬时」。
+/// 原则：只有服务器明确判定未登录/凭证无效时才删 cookie，网络抖动不丢登录态。
+fn classify_validation_failure(err: &NeteaseError) -> ValidationFailure {
+    match err {
+        // 鉴权类业务码（-100 需要登录 / 301 未登录）→ cookie 已被服务器拒绝
+        NeteaseError::Api { code, .. } if NeteaseError::is_auth_code(*code) => {
+            ValidationFailure::Auth
+        }
+        // 其它业务错误（如 -460 网络频繁）不能证明 cookie 无效 → 保留
+        NeteaseError::Api { .. } => ValidationFailure::Transient,
+        // 结构性验证失败（响应缺 account/profile）→ cookie 未被接受
+        NeteaseError::CookieValidationFailed(_) => ValidationFailure::Auth,
+        // 网络/IO/序列化/加密等基础设施错误 → 保留
+        _ => ValidationFailure::Transient,
     }
 }
 
@@ -451,5 +541,143 @@ mod tests {
 
         let reloaded = config::load_state(dir.path()).unwrap();
         assert_eq!(reloaded.device_id, client.state.device_id);
+    }
+    #[test]
+    fn api_code_gate_accepts_200_and_missing_code() {
+        assert!(is_acceptable_api_code("/api/cloudsearch/pc", Some(200)));
+        assert!(is_acceptable_api_code("/api/v3/song/detail", None));
+        assert_eq!(
+            body_api_code(&serde_json::json!({ "code": 200, "result": {} })),
+            Some(200)
+        );
+        assert_eq!(body_api_code(&serde_json::json!({ "songs": [] })), None);
+        // 非 object body（如纯文本响应）无业务码
+        assert_eq!(body_api_code(&Value::String("ok".to_owned())), None);
+    }
+
+    #[test]
+    fn api_code_gate_rejects_error_codes() {
+        assert!(!is_acceptable_api_code("/api/cloudsearch/pc", Some(-460)));
+        assert!(!is_acceptable_api_code("/api/nuser/account/get", Some(301)));
+        assert!(!is_acceptable_api_code("/api/user/playlist", Some(400)));
+    }
+
+    #[test]
+    fn api_code_gate_exempts_qr_polling_codes() {
+        let qr = "/api/login/qrcode/client/login";
+        for code in 800..=803 {
+            assert!(
+                is_acceptable_api_code(qr, Some(code)),
+                "QR 轮询 code={code} 应放行"
+            );
+        }
+        // 豁免只对二维码轮询端点生效
+        assert!(!is_acceptable_api_code("/api/cloudsearch/pc", Some(801)));
+        // 二维码端点的其它错误码仍拒绝
+        assert!(!is_acceptable_api_code(qr, Some(-460)));
+    }
+
+    #[test]
+    fn api_error_message_prefers_msg_then_message() {
+        assert_eq!(
+            api_error_message(&serde_json::json!({ "code": -460, "msg": "网络频繁" })),
+            "网络频繁"
+        );
+        assert_eq!(
+            api_error_message(&serde_json::json!({ "code": 301, "message": "未登录" })),
+            "未登录"
+        );
+        assert_eq!(
+            api_error_message(&serde_json::json!({ "code": 500 })),
+            "未知错误"
+        );
+    }
+
+    #[test]
+    fn classify_auth_failures_remove_cookie() {
+        // 鉴权类业务码 → 删除路径
+        for code in [-100, 301] {
+            assert!(
+                matches!(
+                    classify_validation_failure(&NeteaseError::Api {
+                        code,
+                        msg: "未登录".to_owned()
+                    }),
+                    ValidationFailure::Auth
+                ),
+                "code={code} 应归类为认证形失败"
+            );
+        }
+        // 结构性验证失败 → 删除路径
+        assert!(matches!(
+            classify_validation_failure(&NeteaseError::CookieValidationFailed(
+                "未找到账号信息".to_owned()
+            )),
+            ValidationFailure::Auth
+        ));
+    }
+
+    #[test]
+    fn classify_transient_failures_keep_cookie() {
+        // 风控类业务码（-460 网络频繁）→ 保留路径
+        assert!(matches!(
+            classify_validation_failure(&NeteaseError::Api {
+                code: -460,
+                msg: "网络频繁".to_owned()
+            }),
+            ValidationFailure::Transient
+        ));
+        // IO 超时 → 保留路径
+        let io_err = NeteaseError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "request timed out",
+        ));
+        assert!(matches!(
+            classify_validation_failure(&io_err),
+            ValidationFailure::Transient
+        ));
+    }
+
+    #[tokio::test]
+    async fn classify_reqwest_error_keeps_cookie() {
+        // 非法 URL 在本地即失败，不产生网络 IO，可得到真实的 reqwest::Error
+        let err = reqwest::Client::new()
+            .post("not a url")
+            .form(&[("params", "x")])
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            classify_validation_failure(&NeteaseError::Reqwest(err)),
+            ValidationFailure::Transient
+        ));
+    }
+
+    #[test]
+    fn is_logged_in_requires_non_empty_music_u() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = NeteaseClient::new(test_cfg(dir.path())).unwrap();
+
+        client
+            .state
+            .cookies
+            .insert("MUSIC_U".to_owned(), "token".to_owned());
+        assert!(client.is_logged_in());
+
+        // 空值（服务端删除指令被 update_cookies 落库后不应出现，但防御性判断）
+        client
+            .state
+            .cookies
+            .insert("MUSIC_U".to_owned(), String::new());
+        assert!(!client.is_logged_in(), "空 MUSIC_U 不应视为已登录");
+
+        client
+            .state
+            .cookies
+            .insert("MUSIC_U".to_owned(), "   ".to_owned());
+        assert!(!client.is_logged_in(), "纯空白 MUSIC_U 不应视为已登录");
+
+        client.state.cookies.remove("MUSIC_U");
+        assert!(!client.is_logged_in());
     }
 }
