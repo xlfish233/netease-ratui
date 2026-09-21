@@ -71,9 +71,36 @@ impl KeyBindings {
         self.map.get(&key).copied()
     }
 
-    /// Bind a key to an action, overwriting any previous binding for that key.
+    /// Bind a key to an action.
+    ///
+    /// 若该键已被【不同】action 占用，则记录警告并拒绝本次绑定（先到先得），
+    /// 既有绑定保持不变；同一 action 重复绑定同一键是幂等操作。
     pub fn bind_key(&mut self, key: KeyCode, action: KeyAction) {
+        if let Some(existing) = self.map.get(&key)
+            && *existing != action
+        {
+            tracing::warn!(
+                "按键 '{key}' 已绑定到操作 '{existing:?}'，拒绝为操作 '{action:?}' 绑定同一键（先到先得）"
+            );
+            return;
+        }
         self.map.insert(key, action);
+    }
+
+    /// 将用户配置的应用结果合并到本表（用户配置优先于默认表）。
+    ///
+    /// - `defined_actions`：用户配置中出现过的所有 action，先释放它们在本表的
+    ///   全部旧键（覆盖「改绑释放旧键」与「空串显式解绑」两种语义）；
+    /// - `user`：用户侧成功建立的键绑定，无条件顶掉本表同键的占用——
+    ///   用户之间的键位冲突已在构建 `user` 时由 [`KeyBindings::bind_key`]
+    ///   按先到先得拒绝，此处不再告警。
+    pub(crate) fn apply_user_bindings(&mut self, user: KeyBindings, defined_actions: &[KeyAction]) {
+        for action in defined_actions {
+            self.unbind_action(action);
+        }
+        for (key, action) in user.map {
+            self.map.insert(key, action);
+        }
     }
 
     /// Remove all bindings for a specific action.

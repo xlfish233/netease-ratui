@@ -2,10 +2,19 @@
 //!
 //! The `keybindings.toml` file allows users to customize keyboard shortcuts.
 //! It supports:
-//! - `useDefaultKeyBindings` (bool): When true (default), user bindings extend defaults.
-//!   When false, only user-defined bindings are active.
+//! - `use_default_key_bindings` (bool, alias `useDefaultKeyBindings`): When true
+//!   (default), user bindings extend defaults. When false, only user-defined
+//!   bindings are active.
 //! - Action-to-key(s) mappings: e.g. `Quit = "q"` or `PlayerTogglePause = ["Space", "p"]`
 //! - Empty string to unbind: e.g. `UiToggleHelp = ""`
+//!
+//! Key strings must be a single character (`"q"`, `"M"`, `"["`) or one of the
+//! named keys accepted by [`parse_key_code`]: `"Space"`, `"Enter"`, `"Esc"` /
+//! `"Escape"`, `"Tab"`, `"BackTab"`, `"Backspace"`, `"Up"`, `"Down"`, `"Left"`,
+//! `"Right"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"Delete"`,
+//! `"Insert"`. Modifier-prefixed combos like `"Ctrl+s"` or `"Alt+Up"` are NOT
+//! supported (modifiers are handled separately in the keyboard handler); such
+//! strings fail to parse and are skipped with a warning.
 
 use super::resolver::action_from_str;
 use crossterm::event::KeyCode;
@@ -18,7 +27,7 @@ use std::path::Path;
 pub struct KeyBindingFile {
     /// When true (default), user bindings extend built-in defaults.
     /// When false, only user-defined bindings are active.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "useDefaultKeyBindings")]
     pub use_default_key_bindings: bool,
 
     /// Action-to-key(s) mappings.
@@ -59,14 +68,20 @@ pub(crate) fn parse_config(contents: &str) -> Result<KeyBindingFile, String> {
 }
 
 /// Build KeyBindings from a parsed config file.
+///
+/// 用户绑定先按 action 名字典序排序后应用到独立空表（`HashMap` 迭代序随机，
+/// 排序保证两个 action 绑同一物理键时胜者跨运行确定，由 [`KeyBindings::bind_key`]
+/// 先到先得拒绝后者），再合并到默认表之上（用户配置优先于默认表）。
 pub(crate) fn build_keybindings(config: KeyBindingFile) -> super::resolver::KeyBindings {
-    let mut bindings = if config.use_default_key_bindings {
-        super::resolver::KeyBindings::default()
-    } else {
-        super::resolver::KeyBindings::empty()
-    };
+    let mut user_bindings = super::resolver::KeyBindings::empty();
+    // 用户配置中出现过的 action：合并时先释放它们在基础表的旧键
+    // （同时覆盖「改绑释放旧键」与「空串显式解绑」两种语义）。
+    let mut defined_actions: Vec<super::resolver::KeyAction> = Vec::new();
 
-    for (action_name, value) in &config.bindings {
+    let mut entries: Vec<(&String, &toml::Value)> = config.bindings.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+
+    for (action_name, value) in entries {
         let action = match action_from_str(action_name) {
             Some(a) => a,
             None => {
@@ -78,24 +93,22 @@ pub(crate) fn build_keybindings(config: KeyBindingFile) -> super::resolver::KeyB
         let keys = parse_key_values(value);
         match keys {
             Some(key_strs) => {
+                defined_actions.push(action);
                 if key_strs.is_empty() || key_strs.len() == 1 && key_strs[0].is_empty() {
                     // Empty string or empty array → unbind this action
-                    bindings.unbind_action(&action);
-                } else {
-                    // First unbind all existing keys for this action
-                    bindings.unbind_action(&action);
-                    // Then bind the specified keys
-                    for key_str in &key_strs {
-                        if key_str.is_empty() {
-                            continue;
+                    continue;
+                }
+                // Bind the specified keys (键位冲突由 bind_key 先到先得拒绝)
+                for key_str in &key_strs {
+                    if key_str.is_empty() {
+                        continue;
+                    }
+                    match parse_key_code(key_str) {
+                        Some(key_code) => {
+                            user_bindings.bind_key(key_code, action);
                         }
-                        match parse_key_code(key_str) {
-                            Some(key_code) => {
-                                bindings.bind_key(key_code, action);
-                            }
-                            None => {
-                                tracing::warn!("keybindings.toml: 无法解析按键 '{key_str}'，跳过");
-                            }
+                        None => {
+                            tracing::warn!("keybindings.toml: 无法解析按键 '{key_str}'，跳过");
                         }
                     }
                 }
@@ -108,6 +121,12 @@ pub(crate) fn build_keybindings(config: KeyBindingFile) -> super::resolver::KeyB
         }
     }
 
+    let mut bindings = if config.use_default_key_bindings {
+        super::resolver::KeyBindings::default()
+    } else {
+        super::resolver::KeyBindings::empty()
+    };
+    bindings.apply_user_bindings(user_bindings, &defined_actions);
     bindings
 }
 
@@ -130,9 +149,12 @@ fn parse_key_values(value: &toml::Value) -> Option<Vec<String>> {
     }
 }
 
-/// Parse a key string like "Space", "q", "Ctrl+s", "Alt+Up" into a KeyCode.
-/// Note: For simplicity, this implementation handles basic keys.
-/// Modifier keys are handled separately in the keyboard handler.
+/// Parse a key string into a KeyCode.
+/// Accepts a single character (e.g. "q", "M") or a named key ("Space", "Enter",
+/// "Esc"/"Escape", "Tab", "BackTab", "Backspace", "Up", "Down", "Left",
+/// "Right", "Home", "End", "PageUp", "PageDown", "Delete", "Insert").
+/// Modifier-prefixed combos like "Ctrl+s"/"Alt+Up" are not supported here;
+/// modifiers are handled separately in the keyboard handler.
 pub(crate) fn parse_key_code(s: &str) -> Option<KeyCode> {
     match s {
         "Space" => Some(KeyCode::Char(' ')),
@@ -313,6 +335,88 @@ Quit = "Q"
         // 'q' should NOT trigger Quit (defaults disabled)
         assert_eq!(bindings.resolve(KeyCode::Char('q')), None);
         // Space should NOT trigger PlayerTogglePause (defaults disabled)
+        assert_eq!(bindings.resolve(KeyCode::Char(' ')), None);
+    }
+
+    /// VAL-KEYBIND-008: 两个 action 绑同一物理键——按 action 名排序在前者胜出（跨运行确定）
+    #[test]
+    fn conflicting_key_sorted_first_action_wins() {
+        let config = parse_config(
+            r#"
+use_default_key_bindings = false
+[bindings]
+Quit = "x"
+MenuOpen = "x"
+"#,
+        )
+        .unwrap();
+        let bindings = build_keybindings(config);
+
+        // 文件里 Quit 在前，但 "MenuOpen" < "Quit"（字典序），排序在前者先绑定并胜出
+        assert_eq!(
+            bindings.resolve(KeyCode::Char('x')),
+            Some(KeyAction::MenuOpen)
+        );
+    }
+
+    /// VAL-KEYBIND-009: 冲突 + 默认表开启——落败 action 的默认键也按覆盖语义释放
+    #[test]
+    fn conflicting_key_with_defaults_releases_both_default_keys() {
+        let config = parse_config(
+            r#"
+use_default_key_bindings = true
+[bindings]
+Quit = "x"
+MenuOpen = "x"
+"#,
+        )
+        .unwrap();
+        let bindings = build_keybindings(config);
+
+        assert_eq!(
+            bindings.resolve(KeyCode::Char('x')),
+            Some(KeyAction::MenuOpen)
+        );
+        // 两个 action 的默认键 ('q'/'m') 均被本次配置释放
+        assert_eq!(bindings.resolve(KeyCode::Char('q')), None);
+        assert_eq!(bindings.resolve(KeyCode::Char('m')), None);
+    }
+
+    /// VAL-KEYBIND-010: 用户配置可覆盖默认表已占用的物理键（用户优先于默认）
+    #[test]
+    fn user_binding_overrides_default_occupied_key() {
+        let config = parse_config(
+            r#"
+use_default_key_bindings = true
+[bindings]
+Quit = "m"
+"#,
+        )
+        .unwrap();
+        let bindings = build_keybindings(config);
+
+        // 'm' 原为 MenuOpen 默认键，用户改绑给 Quit 后应归 Quit（不被先到先得拒绝）
+        assert_eq!(bindings.resolve(KeyCode::Char('m')), Some(KeyAction::Quit));
+        // Quit 的旧默认键释放
+        assert_eq!(bindings.resolve(KeyCode::Char('q')), None);
+    }
+
+    /// VAL-KEYBIND-011: `useDefaultKeyBindings`（camelCase 别名）被识别
+    #[test]
+    fn camel_case_use_default_key_bindings_alias_recognized() {
+        let config = parse_config(
+            r#"
+useDefaultKeyBindings = false
+[bindings]
+Quit = "Q"
+"#,
+        )
+        .unwrap();
+        let bindings = build_keybindings(config);
+
+        // 与 snake_case 写法等效：默认表不合并
+        assert_eq!(bindings.resolve(KeyCode::Char('Q')), Some(KeyAction::Quit));
+        assert_eq!(bindings.resolve(KeyCode::Char('q')), None);
         assert_eq!(bindings.resolve(KeyCode::Char(' ')), None);
     }
 
