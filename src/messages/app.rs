@@ -1,4 +1,4 @@
-use crate::app::{AppSnapshot, UiFocus};
+use crate::app::UiFocus;
 use crate::error::MessageError;
 
 #[derive(Debug)]
@@ -99,7 +99,7 @@ pub enum AppCommand {
 
 #[derive(Debug)]
 pub enum AppEvent {
-    State(Box<AppSnapshot>),
+    // 状态快照不再走事件通道：改由 tokio watch（最新者胜）投递，见 CoreDispatch::tx_state
     #[allow(dead_code)]
     Toast(String),
     #[allow(dead_code)]

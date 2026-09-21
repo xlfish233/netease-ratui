@@ -5,6 +5,7 @@ use crate::error::PlayerStateError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CURRENT_VERSION: u8 = 3;
@@ -352,20 +353,22 @@ pub fn apply_snapshot_to_app(
     }
 
     // 恢复歌单（只恢复基本信息，不恢复歌曲详情）
-    app.playlists = snapshot
-        .playlists
-        .iter()
-        .map(|lite| Playlist {
-            id: lite.id,
-            name: lite.name.clone(),
-            track_count: lite.track_count,
-            special_type: if use_default_special_type {
-                0 // 版本 1 兼容：旧数据没有 special_type
-            } else {
-                lite.special_type
-            },
-        })
-        .collect();
+    app.playlists = Arc::new(
+        snapshot
+            .playlists
+            .iter()
+            .map(|lite| Playlist {
+                id: lite.id,
+                name: lite.name.clone(),
+                track_count: lite.track_count,
+                special_type: if use_default_special_type {
+                    0 // 版本 1 兼容：旧数据没有 special_type
+                } else {
+                    lite.special_type
+                },
+            })
+            .collect(),
+    );
 
     // 诊断日志：记录恢复的歌单信息
     tracing::info!(
@@ -891,7 +894,7 @@ mod tests {
         assert!(app.play_queue.current().is_none());
         let ordered_ids: Vec<_> = app
             .play_queue
-            .ordered_songs()
+            .ordered_songs_arc()
             .iter()
             .map(|song| song.id)
             .collect();

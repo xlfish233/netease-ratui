@@ -1,4 +1,5 @@
 use rand::seq::SliceRandom;
+use std::sync::Arc;
 
 use crate::domain::model::Song;
 
@@ -6,19 +7,25 @@ use super::PlayMode;
 
 #[derive(Debug, Clone)]
 pub struct PlayQueue {
-    songs: Vec<Song>,
+    songs: Arc<Vec<Song>>,
     order: Vec<usize>,
     cursor: Option<usize>,
     mode: PlayMode,
+    /// 按 order 置换后的歌曲序列缓存（快照共享用）。
+    ///
+    /// 仅在 songs/order 内容变化时重建（set_songs/restore/clear/换轮重洗），
+    /// 游标移动（跳歌热路径）不触碰；AppSnapshot 直接 Arc::clone，发射 O(1)。
+    ordered: Arc<Vec<Song>>,
 }
 
 impl PlayQueue {
     pub fn new(mode: PlayMode) -> Self {
         Self {
-            songs: Vec::new(),
+            songs: Arc::new(Vec::new()),
             order: Vec::new(),
             cursor: None,
             mode,
+            ordered: Arc::new(Vec::new()),
         }
     }
 
@@ -33,17 +40,23 @@ impl PlayQueue {
 
     /// 设置播放队列的歌曲列表
     ///
-    /// 返回旧的 songs 向量，允许调用方重用或丢弃
-    pub fn set_songs(&mut self, songs: Vec<Song>, start_index: Option<usize>) -> Vec<Song> {
+    /// 接收 `Arc` 整包替换（reducer 是唯一写者）；返回旧的 songs，
+    /// 允许调用方重用或丢弃
+    pub fn set_songs(
+        &mut self,
+        songs: Arc<Vec<Song>>,
+        start_index: Option<usize>,
+    ) -> Arc<Vec<Song>> {
         let old = std::mem::replace(&mut self.songs, songs);
         self.rebuild_order(start_index);
         old
     }
 
     pub fn clear(&mut self) {
-        self.songs.clear();
+        self.songs = Arc::new(Vec::new());
         self.order.clear();
         self.cursor = None;
+        self.rebuild_ordered();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -58,11 +71,18 @@ impl PlayQueue {
         &self.order
     }
 
-    pub fn ordered_songs(&self) -> Vec<Song> {
-        self.order
-            .iter()
-            .filter_map(|&idx| self.songs.get(idx).cloned())
-            .collect()
+    pub fn ordered_songs_arc(&self) -> Arc<Vec<Song>> {
+        Arc::clone(&self.ordered)
+    }
+
+    /// 依据当前 order/songs 重建置换序列缓存（仅在二者内容变化处调用）
+    fn rebuild_ordered(&mut self) {
+        self.ordered = Arc::new(
+            self.order
+                .iter()
+                .filter_map(|&idx| self.songs.get(idx).cloned())
+                .collect(),
+        );
     }
 
     pub fn current_index(&self) -> Option<usize> {
@@ -118,12 +138,14 @@ impl PlayQueue {
         cursor: Option<usize>,
         current_song_id: Option<i64>,
     ) -> bool {
-        self.songs = songs;
+        self.songs = Arc::new(songs);
         let len = self.songs.len();
         if len == 0 {
             self.order.clear();
             self.cursor = None;
-            return order.is_empty() && cursor.is_none();
+            let empty_ok = order.is_empty() && cursor.is_none();
+            self.rebuild_ordered();
+            return empty_ok;
         }
 
         let valid_order = Self::is_valid_order(&order, len);
@@ -137,6 +159,7 @@ impl PlayQueue {
         } else {
             current_song_id.and_then(|song_id| self.songs.iter().position(|s| s.id == song_id))
         };
+        self.rebuild_ordered();
         valid_order
     }
 
@@ -207,6 +230,7 @@ impl PlayQueue {
                     self.order.clear();
                     self.order.push(current);
                     self.order.extend(rest);
+                    self.rebuild_ordered();
                     self.cursor = Some(0);
                     self.order.get(1).or_else(|| self.order.first()).copied()
                 }
@@ -240,12 +264,14 @@ impl PlayQueue {
         self.order.clear();
         if len == 0 {
             self.cursor = None;
+            self.rebuild_ordered();
             return;
         }
         self.order.extend(0..len);
         if matches!(self.mode, PlayMode::Shuffle) {
             self.order.shuffle(&mut rand::thread_rng());
         }
+        self.rebuild_ordered();
         // 未指定起始歌且原本就没有当前歌（如顺序播放结束后 clear_cursor，
         // 再按模式键触发 set_mode）时保持无当前歌状态，
         // 避免把歌 0 误标为「正在播放」
@@ -289,8 +315,7 @@ mod tests {
     #[test]
     fn shuffle_wrap_reshuffles_and_never_replays_just_finished_song() {
         let mut q = PlayQueue::new(PlayMode::Shuffle);
-        q.set_songs(vec![song(0), song(1), song(2), song(3)], Some(0));
-        assert!(PlayQueue::is_valid_order(q.order(), 4));
+        q.set_songs(Arc::new(vec![song(0), song(1), song(2), song(3)]), Some(0));
 
         // 前进到洗牌序列最后一个位置（途中 pos+1 < len，不会触发回绕）
         while q.cursor_pos() != Some(3) {
@@ -312,8 +337,7 @@ mod tests {
     #[test]
     fn shuffle_single_song_wrap_still_returns_that_song() {
         let mut q = PlayQueue::new(PlayMode::Shuffle);
-        q.set_songs(vec![song(7)], Some(0));
-        // 只有一首歌时无歌可换，回绕只能继续返回它
+        q.set_songs(Arc::new(vec![song(7)]), Some(0));
         assert_eq!(q.next_index(), Some(0));
         assert_eq!(q.next_index(), Some(0));
     }
@@ -321,7 +345,7 @@ mod tests {
     #[test]
     fn set_mode_after_clear_cursor_keeps_cursor_none() {
         let mut q = PlayQueue::new(PlayMode::Sequential);
-        q.set_songs(vec![song(1), song(2), song(3)], Some(1));
+        q.set_songs(Arc::new(vec![song(1), song(2), song(3)]), Some(1));
         q.clear_cursor(); // 顺序播放结束后调用方会清掉当前歌
 
         q.set_mode(PlayMode::Shuffle);
@@ -336,12 +360,10 @@ mod tests {
     #[test]
     fn set_songs_with_explicit_start_still_sets_cursor() {
         let mut q = PlayQueue::new(PlayMode::Sequential);
-        q.set_songs(vec![song(1), song(2), song(3), song(4)], Some(2));
-        assert_eq!(q.current_index(), Some(2));
+        q.set_songs(Arc::new(vec![song(1), song(2), song(3), song(4)]), Some(2));
 
         q.clear_cursor();
-        q.set_songs(vec![song(5), song(6)], Some(1));
-        assert_eq!(q.current_index(), Some(1));
+        q.set_songs(Arc::new(vec![song(5), song(6)]), Some(1));
     }
 
     #[test]

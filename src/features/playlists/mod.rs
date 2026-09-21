@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::app::{PlaylistMode, PlaylistPreload, PreloadStatus};
 
 use crate::core::FeatureOutcome;
@@ -111,12 +113,14 @@ pub async fn handle_playlists_command(
                         && !preload.songs.is_empty()
                     {
                         // 保留 playlist_tracks 给 UI 显示，同时克隆给 play_queue
-                        app.playlist_tracks = preload.songs.clone();
+                        app.playlist_tracks = Arc::new(preload.songs.clone());
                         app.playlist_tracks_selected = 0;
                         app.playlist_mode = PlaylistMode::Tracks;
 
                         // 克隆一份给 play_queue（不转移 playlist_tracks 的所有权）
-                        let _old = app.play_queue.set_songs(preload.songs.clone(), Some(0));
+                        let _old = app
+                            .play_queue
+                            .set_songs(Arc::new(preload.songs.clone()), Some(0));
                         app.consecutive_unavailable = 0;
 
                         next_song_cache.reset(); // 失效预缓存
@@ -218,7 +222,7 @@ pub async fn handle_playlists_command(
 
                 // 克隆一份给 play_queue（保留 playlist_tracks 给 UI 显示）
                 let _old = app.play_queue.set_songs(
-                    app.playlist_tracks.clone(),
+                    Arc::clone(&app.playlist_tracks),
                     Some(app.playlist_tracks_selected),
                 );
                 app.consecutive_unavailable = 0;
@@ -278,14 +282,14 @@ pub async fn handle_playlists_event(
     if !request_tracker.accept(&key, req_id) {
         return FeatureOutcome::NotMine;
     }
-    app.playlists = playlists;
+    app.playlists = Arc::new(playlists);
     app.playlists_selected = app
         .playlists
         .iter()
         .position(|p| p.special_type == 5 || p.name.contains("我喜欢"))
         .unwrap_or(0);
     app.playlist_mode = PlaylistMode::List;
-    app.playlist_tracks.clear();
+    app.playlist_tracks = Arc::new(Vec::new());
     app.playlist_tracks_selected = 0;
 
     // 新增：在调用 start_for_playlists 前记录
@@ -403,9 +407,8 @@ pub async fn handle_songs_event(
         let songs = loader.songs;
 
         // 更新预加载缓存
-        // 克隆保存到预加载缓存（songs 会被赋值给 playlist_tracks）
-        // 注意：这里需要克隆是因为 songs 还要赋值给 app.playlist_tracks
-        // TODO: 考虑使用 Arc<Song> 避免克隆
+        // 克隆保存到预加载缓存（缓存自身持有独立 Vec）
+        // playlist_tracks 与 play_queue 通过 Arc 共享同一份 songs，无需再克隆
         if let std::collections::hash_map::Entry::Occupied(mut entry) =
             app.playlist_preloads.entry(playlist_id)
         {
@@ -417,11 +420,12 @@ pub async fn handle_songs_event(
             preload::update_preload_summary(app);
         }
 
-        app.playlist_tracks = songs.clone();
+        // 队列/曲目共享同一 Arc：一次分配，双处引用
+        let songs = Arc::new(songs);
+        app.playlist_tracks = Arc::clone(&songs);
         app.playlist_tracks_selected = 0;
         app.playlist_mode = PlaylistMode::Tracks;
 
-        // 克隆一份给 play_queue（保留 playlist_tracks 给 UI 显示）
         let _old = app.play_queue.set_songs(songs, Some(0));
         app.consecutive_unavailable = 0;
 
@@ -463,6 +467,7 @@ mod tests {
     use crate::app::{App, Playlist};
     use crate::core::infra::{PreloadManager, RequestKey, RequestTracker};
     use crate::core::{CoreEffects, FeatureOutcome};
+    use std::sync::Arc;
 
     fn song(id: i64) -> crate::domain::model::Song {
         crate::domain::model::Song {
@@ -559,12 +564,12 @@ mod tests {
     #[tokio::test]
     async fn preload_owned_detail_event_is_handled() {
         let mut app = App {
-            playlists: vec![Playlist {
+            playlists: Arc::new(vec![Playlist {
                 id: 5,
                 name: "预加载目标歌单".to_owned(),
                 track_count: 0,
                 special_type: 0,
-            }],
+            }]),
             ..Default::default()
         };
         let mut preload_mgr = PreloadManager::default();

@@ -84,10 +84,11 @@ async fn main() -> Result<(), AppError> {
 
     match cli.command.unwrap_or(Command::Tui) {
         Command::Tui => {
-            let (tx, rx, app_actor) = core::spawn_app_actor(cfg, audio_backend);
+            let (tx, rx, state_rx, app_actor) = core::spawn_app_actor(cfg, audio_backend);
             // 保留一份命令通道副本：TUI 异常退出时用于通知 actor 执行最终保存
             let quit_tx = tx.clone();
-            if let Err(e) = run_tui(AppSnapshot::from_app(&App::default()), tx, rx).await {
+            if let Err(e) = run_tui(AppSnapshot::from_app(&App::default()), tx, rx, state_rx).await
+            {
                 tracing::warn!(err = %e, "TUI 异常退出，尝试保存播放状态后返回错误");
                 // best-effort 通知 actor 退出（Quit 会触发最终 save）；发送失败只 warn
                 if quit_tx.try_send(AppCommand::Quit).is_err() {

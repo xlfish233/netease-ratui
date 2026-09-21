@@ -391,6 +391,7 @@ mod tests {
     use crate::audio_worker::{AudioBufferState, AudioStreamHint};
     use crate::domain::model::Playlist;
     use crate::ui::tui::utils::{MIN_CANVAS_HEIGHT, MIN_CANVAS_WIDTH};
+    use std::sync::Arc;
 
     fn song(id: i64, name: &str, artists: &str) -> Song {
         Song {
@@ -442,7 +443,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.playlists = vec![
+        app.playlists = Arc::new(vec![
             Playlist {
                 id: 1,
                 name: "我喜欢的音乐".to_owned(),
@@ -461,7 +462,7 @@ mod tests {
                 track_count: 30,
                 special_type: 0,
             },
-        ];
+        ]);
         app.playlists_selected = 0;
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -492,12 +493,12 @@ mod tests {
             ..Default::default()
         };
         app.playlist_mode = PlaylistMode::Tracks;
-        app.playlist_tracks = vec![
+        app.playlist_tracks = Arc::new(vec![
             song(1, "Song A", "Artist A"),
             song(2, "Song B", "Artist B"),
             song(3, "Song C", "Artist C"),
             song(4, "Song D", "Artist D"),
-        ];
+        ]);
         app.playlist_tracks_selected = 0;
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -527,11 +528,11 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![
+        app.search_results = Arc::new(vec![
             song(1, "Result A", "Artist A"),
             song(2, "Result B", "Artist B"),
             song(3, "Result C", "Artist C"),
-        ];
+        ]);
         app.search_selected = 0;
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -558,7 +559,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![song(1, "Result A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -578,7 +579,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![song(1, "Result A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -598,7 +599,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![song(1, "Result A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -618,7 +619,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![song(1, "Result A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -638,7 +639,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![];
+        app.search_results = Arc::new(vec![]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -658,12 +659,12 @@ mod tests {
             ..Default::default()
         };
         app.playlist_mode = PlaylistMode::List;
-        app.playlists = vec![Playlist {
+        app.playlists = Arc::new(vec![Playlist {
             id: 1,
             name: "test".to_owned(),
             track_count: 10,
             special_type: 0,
-        }];
+        }]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -690,11 +691,11 @@ mod tests {
             ..Default::default()
         };
         app.playlist_mode = PlaylistMode::Tracks;
-        app.playlist_tracks = vec![
+        app.playlist_tracks = Arc::new(vec![
             song(1, "Song A", "Artist A"),
             song(2, "Song B", "Artist B"),
             song(3, "Song C", "Artist C"),
-        ];
+        ]);
         let snapshot = AppSnapshot::from_app(&app);
 
         // First click: selects item 1 (Song B) — row 2 within panel (row 0 = border, row 1 = item 0, row 2 = item 1)
@@ -733,11 +734,11 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![
+        app.search_results = Arc::new(vec![
             song(1, "Result A", "Artist A"),
             song(2, "Result B", "Artist B"),
             song(3, "Result C", "Artist C"),
-        ];
+        ]);
         let snapshot = AppSnapshot::from_app(&app);
 
         // First click: selects item 2 (Result C)
@@ -777,13 +778,16 @@ mod tests {
             ..Default::default()
         };
         app.playlist_mode = PlaylistMode::Tracks;
-        app.playlists = vec![Playlist {
+        app.playlists = Arc::new(vec![Playlist {
             id: 1,
             name: "歌单A".to_owned(),
             track_count: 10,
             special_type: 0,
-        }];
-        app.playlist_tracks = vec![song(1, "Song A", "Artist A"), song(2, "Song B", "Artist B")];
+        }]);
+        app.playlist_tracks = Arc::new(vec![
+            song(1, "Song A", "Artist A"),
+            song(2, "Song B", "Artist B"),
+        ]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -824,10 +828,10 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![
+        app.search_results = Arc::new(vec![
             song(1, "Result A", "Artist A"),
             song(2, "Result B", "Artist B"),
-        ];
+        ]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -866,7 +870,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.playlists = vec![
+        app.playlists = Arc::new(vec![
             Playlist {
                 id: 1,
                 name: "歌单A".to_owned(),
@@ -879,7 +883,7 @@ mod tests {
                 track_count: 20,
                 special_type: 0,
             },
-        ];
+        ]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -918,7 +922,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![song(1, "Result A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -1418,7 +1422,7 @@ mod tests {
             ..Default::default()
         };
         app.play_total_ms = Some(240_000);
-        app.search_results = vec![song(1, "Song A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Song A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -1456,7 +1460,7 @@ mod tests {
             ..Default::default()
         };
         app.play_total_ms = Some(240_000);
-        app.search_results = vec![song(1, "Song A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Song A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -1493,7 +1497,7 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![song(1, "Result A", "Artist A")];
+        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
         let snapshot = AppSnapshot::from_app(&app);
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
@@ -1568,11 +1572,11 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![
+        app.search_results = Arc::new(vec![
             song(1, "Result A", "Artist A"),
             song(2, "Result B", "Artist B"),
             song(3, "Result C", "Artist C"),
-        ];
+        ]);
         app.toast = Some(crate::app::Toast::info("test toast"));
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -1643,9 +1647,11 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = (0..20)
-            .map(|i| song(i, &format!("Song {i}"), "Artist"))
-            .collect();
+        app.search_results = Arc::new(
+            (0..20)
+                .map(|i| song(i, &format!("Song {i}"), "Artist"))
+                .collect(),
+        );
         app.search_selected = 15;
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -1678,11 +1684,11 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.search_results = vec![
+        app.search_results = Arc::new(vec![
             song(1, "Result A", "Artist A"),
             song(2, "Result B", "Artist B"),
             song(3, "Result C", "Artist C"),
-        ];
+        ]);
         app.search_selected = 0;
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -1709,14 +1715,16 @@ mod tests {
             logged_in: true,
             ..Default::default()
         };
-        app.playlists = (0..25)
-            .map(|i| Playlist {
-                id: i,
-                name: format!("歌单{i}"),
-                track_count: 10,
-                special_type: 0,
-            })
-            .collect();
+        app.playlists = Arc::new(
+            (0..25)
+                .map(|i| Playlist {
+                    id: i,
+                    name: format!("歌单{i}"),
+                    track_count: 10,
+                    special_type: 0,
+                })
+                .collect(),
+        );
         // 25 条、可视 18 行、selected=24 贴底 → offset = 24 + 1 - 18 = 7
         app.playlists_selected = 24;
         let snapshot = AppSnapshot::from_app(&app);

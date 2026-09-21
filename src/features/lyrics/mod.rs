@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App,
@@ -88,7 +90,7 @@ pub async fn handle_lyric_event(
         return FeatureOutcome::NotMine;
     }
     app.lyrics_song_id = Some(song_id);
-    app.lyrics = lyrics;
+    app.lyrics = Arc::new(lyrics);
     app.lyrics_selected = 0;
     app.lyrics_status = if app.lyrics.is_empty() {
         "暂无歌词".to_owned()

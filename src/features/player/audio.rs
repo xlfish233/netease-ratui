@@ -10,6 +10,7 @@ use crate::core::prelude::{
 };
 use crate::core::utils;
 use crate::features::player::playback::play_next;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn format_bytes(bytes: u64) -> String {
@@ -260,7 +261,7 @@ pub async fn handle_audio_event(
             );
 
             app.lyrics_song_id = None;
-            app.lyrics.clear();
+            app.lyrics = Arc::new(Vec::new());
             app.lyrics_status = "加载歌词...".to_owned();
             let id = ctx
                 .request_tracker

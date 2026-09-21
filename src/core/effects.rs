@@ -3,7 +3,7 @@ use crate::audio_worker::AudioCommand;
 use crate::error::MessageError;
 use crate::messages::app::AppEvent;
 use crate::netease::actor::NeteaseCommand;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Default)]
 pub struct CoreEffects {
@@ -91,6 +91,9 @@ pub struct CoreDispatch<'a> {
     pub(super) tx_netease_hi: &'a mpsc::Sender<NeteaseCommand>,
     pub(super) tx_netease_lo: &'a mpsc::Sender<NeteaseCommand>,
     pub(super) tx_audio: &'a mpsc::Sender<AudioCommand>,
+    /// 状态快照通道：watch 最新者胜、非阻塞，UI 渲染慢只丢帧不反压 reducer
+    pub(super) tx_state: &'a watch::Sender<AppSnapshot>,
+    /// Toast/Error 等低频事件仍走 mpsc（保持与 UI 的有序事件语义）
     pub(super) tx_evt: &'a mpsc::Sender<AppEvent>,
 }
 
@@ -101,7 +104,8 @@ pub async fn run_effects(effects: CoreEffects, dispatch: &CoreDispatch<'_>) {
                 // 已在 reducer 循环中处理，跳过
             }
             CoreEffect::EmitState(app) => {
-                let _ = dispatch.tx_evt.send(AppEvent::State(app)).await;
+                // watch：整包替换最新快照并唤醒接收端，天然合并多帧为最新一帧
+                let _ = dispatch.tx_state.send(*app);
             }
             CoreEffect::EmitToast(msg) => {
                 let _ = dispatch.tx_evt.send(AppEvent::Toast(msg)).await;

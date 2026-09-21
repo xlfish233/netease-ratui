@@ -234,6 +234,9 @@ impl PlayMode {
     }
 }
 
+/// 大集合字段（搜索结果/歌单/歌单曲目/歌词/播放队列）用 `Arc` 承载：
+/// reducer 是唯一写者，每次整包替换而非原地修改；`AppSnapshot::from_app`
+/// 发射时对这些字段仅做 `Arc::clone`（O(1)），避免高频发射下的全量深拷贝。
 #[derive(Debug, Clone)]
 pub struct App {
     pub view: View,
@@ -254,7 +257,7 @@ pub struct App {
     pub login_cookie_input_visible: bool,
 
     pub search_input: String,
-    pub search_results: Vec<Song>,
+    pub search_results: Arc<Vec<Song>>,
     pub search_selected: usize,
     pub search_status: String,
 
@@ -283,10 +286,10 @@ pub struct App {
 
     pub account_uid: Option<i64>,
     pub account_nickname: Option<String>,
-    pub playlists: Vec<Playlist>,
+    pub playlists: Arc<Vec<Playlist>>,
     pub playlists_selected: usize,
     pub playlist_mode: PlaylistMode,
-    pub playlist_tracks: Vec<Song>,
+    pub playlist_tracks: Arc<Vec<Song>>,
     pub playlist_tracks_selected: usize,
     pub playlists_status: String,
 
@@ -294,7 +297,7 @@ pub struct App {
     pub preload_summary: String,
 
     pub lyrics_song_id: Option<i64>,
-    pub lyrics: Vec<LyricLine>,
+    pub lyrics: Arc<Vec<LyricLine>>,
     pub lyrics_status: String,
     pub lyrics_follow: bool,
     pub lyrics_selected: usize,
@@ -326,7 +329,7 @@ impl Default for App {
             login_cookie_input: String::new(),
             login_cookie_input_visible: false,
             search_input: String::new(),
-            search_results: Vec::new(),
+            search_results: Arc::new(Vec::new()),
             search_selected: 0,
             search_status: "输入关键词，回车搜索".to_owned(),
             now_playing: None,
@@ -349,10 +352,10 @@ impl Default for App {
             crossfade_ms: 300,
             account_uid: None,
             account_nickname: None,
-            playlists: Vec::new(),
+            playlists: Arc::new(Vec::new()),
             playlists_selected: 0,
             playlist_mode: PlaylistMode::List,
-            playlist_tracks: Vec::new(),
+            playlist_tracks: Arc::new(Vec::new()),
             playlist_tracks_selected: 0,
             playlists_status: "等待登录后加载歌单".to_owned(),
 
@@ -360,7 +363,7 @@ impl Default for App {
             preload_summary: String::new(),
 
             lyrics_song_id: None,
-            lyrics: Vec::new(),
+            lyrics: Arc::new(Vec::new()),
             lyrics_status: "暂无歌词".to_owned(),
             lyrics_follow: true,
             lyrics_selected: 0,
@@ -407,7 +410,7 @@ pub struct AppSnapshot {
     pub menu_items: Vec<String>,
     pub search_input: String,
     pub player: PlayerSnapshot,
-    pub queue: Vec<Song>,
+    pub queue: Arc<Vec<Song>>,
     pub queue_pos: Option<usize>,
     pub view_state: AppViewSnapshot,
     pub keybindings: SharedKeyBindings,
@@ -468,7 +471,7 @@ pub struct LoginSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct SearchSnapshot {
-    pub search_results: Vec<Song>,
+    pub search_results: Arc<Vec<Song>>,
     pub search_selected: usize,
     pub search_status: String,
 }
@@ -476,16 +479,16 @@ pub struct SearchSnapshot {
 #[derive(Debug, Clone)]
 pub struct PlaylistsSnapshot {
     pub playlist_mode: PlaylistMode,
-    pub playlists: Vec<Playlist>,
+    pub playlists: Arc<Vec<Playlist>>,
     pub playlists_selected: usize,
-    pub playlist_tracks: Vec<Song>,
+    pub playlist_tracks: Arc<Vec<Song>>,
     pub playlist_tracks_selected: usize,
     pub playlists_status: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct LyricsSnapshot {
-    pub lyrics: Vec<LyricLine>,
+    pub lyrics: Arc<Vec<LyricLine>>,
     pub lyrics_status: String,
     pub lyrics_follow: bool,
     pub lyrics_selected: usize,
@@ -520,8 +523,8 @@ impl AppSnapshot {
     ///    - 如果使用引用，App 更新时可能导致 UI 读取到不一致的状态
     ///
     /// 3. **类型系统要求**
-    ///    - `AppEvent::State(Box<AppSnapshot>)` 需要拥有所有权
-    ///    - `mpsc::Sender` 需要发送拥有所有权的值
+    ///    - 快照经 `tokio::sync::watch` 发往 UI（最新者胜），需要拥有所有权
+    ///    - 大集合字段（歌单/曲目/搜索结果/歌词）以 `Arc` 共享，克隆为 O(1)
     ///
     /// ### 性能考虑
     ///
@@ -532,10 +535,9 @@ impl AppSnapshot {
     ///
     /// **克隆开销分析**：
     /// - 小字符串（`now_playing: Option<String>`）- 开销小
-    /// - `Vec<Song>`（队列、搜索结果、歌单）- 开销较大
-    ///   - 典型场景：搜索结果 30 首，歌单 200 首
-    ///   - Song 结构：约 50-100 字节
-    ///   - 总开销：可接受范围
+    /// - 大集合（`Arc<Vec<Song>>` 歌单/曲目/搜索结果、`Arc<Vec<LyricLine>>` 歌词）
+    ///   - `from_app` 仅 `Arc::clone` 引用计数递增，O(1) 无深拷贝
+    /// - `queue` 直接共享 PlayQueue 内置换序列的 Arc 缓存（仅 order/songs 变化时重建），O(1)
     ///
     /// ## 使用示例
     ///
@@ -543,9 +545,9 @@ impl AppSnapshot {
     /// // 在 Core 线程中创建快照
     /// effects.emit_state(app);
     ///
-    /// // 在 UI 线程中接收快照
-    /// AppEvent::State(snapshot) => {
-    ///     app = *snapshot;
+    /// // 在 UI 线程中接收快照（watch 最新者胜）
+    /// if state_rx.has_changed().unwrap_or(false) {
+    ///     app = state_rx.borrow_and_update().clone();
     /// }
     /// ```
     pub fn from_app(app: &App) -> Self {
@@ -573,23 +575,23 @@ impl AppSnapshot {
             }),
             View::Playlists => AppViewSnapshot::Playlists(PlaylistsSnapshot {
                 playlist_mode: app.playlist_mode,
-                playlists: app.playlists.clone(),
+                playlists: Arc::clone(&app.playlists),
                 playlists_selected: app.playlists_selected,
                 playlist_tracks: if matches!(app.playlist_mode, PlaylistMode::Tracks) {
-                    app.playlist_tracks.clone()
+                    Arc::clone(&app.playlist_tracks)
                 } else {
-                    Vec::new()
+                    Arc::new(Vec::new())
                 },
                 playlist_tracks_selected: app.playlist_tracks_selected,
                 playlists_status: app.playlists_status.clone(),
             }),
             View::Search => AppViewSnapshot::Search(SearchSnapshot {
-                search_results: app.search_results.clone(),
+                search_results: Arc::clone(&app.search_results),
                 search_selected: app.search_selected,
                 search_status: app.search_status.clone(),
             }),
             View::Lyrics => AppViewSnapshot::Lyrics(LyricsSnapshot {
-                lyrics: app.lyrics.clone(),
+                lyrics: Arc::clone(&app.lyrics),
                 lyrics_status: app.lyrics_status.clone(),
                 lyrics_follow: app.lyrics_follow,
                 lyrics_selected: app.lyrics_selected,
@@ -615,7 +617,7 @@ impl AppSnapshot {
             menu_items: app.menu_items.clone(),
             search_input: app.search_input.clone(),
             player,
-            queue: app.play_queue.ordered_songs(),
+            queue: app.play_queue.ordered_songs_arc(),
             queue_pos: app.play_queue.cursor_pos(),
             view_state,
             keybindings: app.keybindings.clone(),

@@ -1,4 +1,4 @@
-use crate::app::App;
+use crate::app::{App, AppSnapshot};
 use crate::audio_worker::{AudioBackend, AudioCommand, AudioEvent, AudioSettings};
 use crate::core::FeatureOutcome;
 use crate::messages::app::{AppCommand, AppEvent};
@@ -8,6 +8,7 @@ use crate::settings as app_settings;
 
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::core::effects::{CoreDispatch, CoreEffect, CoreEffects, run_effects};
@@ -173,10 +174,13 @@ pub fn spawn_app_actor(
 ) -> (
     mpsc::Sender<AppCommand>,
     mpsc::Receiver<AppEvent>,
+    watch::Receiver<AppSnapshot>,
     JoinHandle<()>,
 ) {
     let (tx_cmd, mut rx_cmd) = mpsc::channel::<AppCommand>(64);
     let (tx_evt, rx_evt) = mpsc::channel::<AppEvent>(64);
+    // 状态快照专用 watch 通道：初始值为默认快照，发射即整包替换（最新者胜）
+    let (tx_state, rx_state) = watch::channel(AppSnapshot::from_app(&App::default()));
 
     let data_dir = cfg.data_dir.clone();
 
@@ -299,6 +303,7 @@ pub fn spawn_app_actor(
             tx_netease_hi: &tx_netease_hi,
             tx_netease_lo: &tx_netease_lo,
             tx_audio: &tx_audio,
+            tx_state: &tx_state,
             tx_evt: &tx_evt,
         };
 
@@ -379,5 +384,5 @@ pub fn spawn_app_actor(
         }
     });
 
-    (tx_cmd, rx_evt, join_handle)
+    (tx_cmd, rx_evt, rx_state, join_handle)
 }

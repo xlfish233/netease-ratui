@@ -202,6 +202,7 @@ mod tests {
     use crate::core::reducer::CoreState;
     use crate::domain::model::SongUrl;
     use crate::netease::actor::NeteaseEvent;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn song_url_starts_playback() {
@@ -317,7 +318,7 @@ mod tests {
         state
             .app
             .play_queue
-            .set_songs(vec![song(1), song(2), song(3)], Some(0));
+            .set_songs(Arc::new(vec![song(1), song(2), song(3)]), Some(0));
 
         // 第 1 首不可播 → 应跳到第 2 首（发出第 2 首的 SongUrl 请求）
         let req1 = 100;
@@ -400,7 +401,7 @@ mod tests {
         state
             .app
             .play_queue
-            .set_songs(vec![song(1), song(2), song(3)], Some(0));
+            .set_songs(Arc::new(vec![song(1), song(2), song(3)]), Some(0));
         state
             .app
             .play_queue
@@ -438,7 +439,7 @@ mod tests {
         state
             .app
             .play_queue
-            .set_songs(vec![song(1), song(2), song(3)], Some(0));
+            .set_songs(Arc::new(vec![song(1), song(2), song(3)]), Some(0));
         let req1 = 101;
         state.request_tracker.issue(RequestKey::SongUrl, || req1);
         state.song_request_titles.insert(1, "song-1".to_owned());
@@ -472,7 +473,7 @@ mod tests {
         state
             .app
             .play_queue
-            .set_songs(vec![song(1), song(2)], Some(0));
+            .set_songs(Arc::new(vec![song(1), song(2)]), Some(0));
         let req1 = 201;
         state.request_tracker.issue(RequestKey::SongUrl, || req1);
         state.song_request_titles.insert(1, "song-1".to_owned());
@@ -580,7 +581,7 @@ mod tests {
         state
             .app
             .play_queue
-            .set_songs(vec![song(1), song(2)], Some(0));
+            .set_songs(Arc::new(vec![song(1), song(2)]), Some(0));
         state
             .next_song_cache
             .prefetch_next(&state.app, &mut effects, &mut state.req_id)

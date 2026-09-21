@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App,
@@ -34,7 +36,7 @@ pub async fn handle_search_command(
                 return FeatureOutcome::Handled;
             }
             app.search_status = "搜索中...".to_owned();
-            app.search_results.clear();
+            app.search_results = Arc::new(Vec::new());
             app.search_selected = 0;
             effects.emit_state(app);
             let id = request_tracker.issue(RequestKey::SourceSearch, || utils::next_id(req_id));
@@ -112,7 +114,7 @@ pub async fn handle_search_command(
         AppCommand::SearchPlaySelected => {
             if let Some(s) = app.search_results.get(app.search_selected) {
                 // 单曲播放：队列只装这首歌，Ended/Next/Prev/seek 才有对象
-                let _old = app.play_queue.set_songs(vec![s.clone()], Some(0));
+                let _old = app.play_queue.set_songs(Arc::new(vec![s.clone()]), Some(0));
                 let title = format!("{} - {}", s.name, s.artists);
                 app.play_status = format!("获取播放链接中: {title}");
                 effects.emit_state(app);
@@ -155,7 +157,7 @@ pub async fn handle_search_songs_event(
         tracing::trace!(req_id, "搜索响应过期，丢弃（Netease）");
         return FeatureOutcome::NotMine;
     }
-    app.search_results = songs;
+    app.search_results = Arc::new(songs);
     app.search_selected = 0;
     app.search_status = format!("结果: {} 首", app.search_results.len());
     effects.emit_state(app);

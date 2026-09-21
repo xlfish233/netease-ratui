@@ -24,12 +24,14 @@ use crate::app::AppSnapshot;
 use crate::messages::app::{AppCommand, AppEvent};
 use std::io;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 /// 主 TUI 入口点 - 从 main.rs 调用
 pub async fn run_tui(
     app: AppSnapshot,
     tx: mpsc::Sender<AppCommand>,
     rx: mpsc::Receiver<AppEvent>,
+    state_rx: watch::Receiver<AppSnapshot>,
 ) -> io::Result<()> {
-    event_loop::run_tui_internal(app, tx, rx).await
+    event_loop::run_tui_internal(app, tx, rx, state_rx).await
 }

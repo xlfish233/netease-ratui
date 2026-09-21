@@ -183,6 +183,7 @@ mod tests {
     use crate::core::reducer::{CoreState, UiAction};
     use crate::messages::app::AppCommand;
     use crate::netease::actor::NeteaseCommand;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn playlists_open_selected_requests_detail() {
@@ -190,12 +191,12 @@ mod tests {
         let mut state = CoreState::new(dir.path());
         let mut effects = crate::core::effects::CoreEffects::default();
 
-        state.app.playlists = vec![Playlist {
+        state.app.playlists = Arc::new(vec![Playlist {
             id: 1,
             name: "test".to_owned(),
             track_count: 0,
             special_type: 0,
-        }];
+        }]);
         state.app.playlists_selected = 0;
         state.app.playlist_mode = PlaylistMode::List;
 
