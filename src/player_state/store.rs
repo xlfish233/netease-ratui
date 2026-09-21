@@ -4,7 +4,6 @@ use crate::domain::model::{Playlist, Song};
 use crate::error::PlayerStateError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -130,7 +129,7 @@ fn app_to_snapshot(app: &App) -> AppStateSnapshot {
         songs: app.play_queue.songs().iter().map(SongLite::from).collect(),
         order: app.play_queue.order().to_vec(),
         cursor: app.play_queue.cursor_pos(),
-        mode: play_mode_to_string(app.play_mode),
+        mode: app.play_mode.to_config_string().to_owned(),
     };
 
     // 转换歌单
@@ -322,7 +321,7 @@ pub fn apply_snapshot_to_app(
             "🎵 [StateRestore] 播放器参数越界，已 clamp 到合法范围"
         );
     }
-    app.play_mode = play_mode_from_string(&snapshot.player.play_queue.mode);
+    app.play_mode = PlayMode::from_config_str(&snapshot.player.play_queue.mode);
 
     // 恢复播放队列
     let songs: Vec<Song> = snapshot
@@ -404,25 +403,6 @@ pub fn apply_snapshot_to_app(
     Ok(())
 }
 
-/// 加载播放器状态
-#[allow(dead_code)]
-pub fn load_player_state(data_dir: &Path) -> Result<AppStateSnapshot, PlayerStateError> {
-    let path = state_path(data_dir);
-    let bytes = fs::read(&path).map_err(PlayerStateError::Io)?;
-    let snapshot: AppStateSnapshot =
-        serde_json::from_slice(&bytes).map_err(PlayerStateError::Serde)?;
-
-    // 检查版本兼容性（支持版本 1 和 2）
-    if snapshot.version > CURRENT_VERSION {
-        return Err(PlayerStateError::IncompatibleVersion {
-            expected: CURRENT_VERSION,
-            found: snapshot.version,
-        });
-    }
-
-    Ok(snapshot)
-}
-
 /// 异步加载播放器状态（避免在 async 运行时中执行阻塞 IO）
 pub async fn load_player_state_async(
     data_dir: &Path,
@@ -440,42 +420,6 @@ pub async fn load_player_state_async(
     }
 
     Ok(snapshot)
-}
-
-/// 保存播放器状态
-#[allow(dead_code)]
-pub fn save_player_state(data_dir: &Path, app: &App) -> Result<(), PlayerStateError> {
-    fs::create_dir_all(data_dir).map_err(PlayerStateError::Io)?;
-
-    let path = state_path(data_dir);
-    let tmp_path = path.with_extension("json.tmp");
-
-    let snapshot = app_to_snapshot(app);
-
-    // 计算播放进度用于日志
-    let elapsed_ms = app.playback_elapsed_ms();
-    let started_at_epoch_ms = snapshot.player.progress.started_at_epoch_ms;
-    let now = chrono::Utc::now().timestamp_millis();
-
-    tracing::info!(
-        "🎵 [StateSave] 保存播放状态: elapsed_ms={}s, started_at_epoch_ms={:?}, paused={}, paused_accum_ms={}ms",
-        elapsed_ms / 1000,
-        started_at_epoch_ms.map(|t| format!("{} (前{}ms)", t, now.saturating_sub(t))),
-        app.paused,
-        app.play_paused_accum_ms,
-    );
-
-    let bytes = serde_json::to_vec_pretty(&snapshot).map_err(PlayerStateError::Serde)?;
-
-    fs::write(&tmp_path, bytes).map_err(PlayerStateError::Io)?;
-
-    // 原子性写入
-    if let Err(e) = fs::rename(&tmp_path, &path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PlayerStateError::Io(e));
-    }
-
-    Ok(())
 }
 
 /// 异步保存播放器状态（避免在 async 运行时中执行阻塞 IO）
@@ -537,25 +481,6 @@ fn state_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STATE_FILE)
 }
 
-fn play_mode_to_string(m: PlayMode) -> String {
-    match m {
-        PlayMode::Sequential => "Sequential",
-        PlayMode::ListLoop => "ListLoop",
-        PlayMode::SingleLoop => "SingleLoop",
-        PlayMode::Shuffle => "Shuffle",
-    }
-    .to_owned()
-}
-
-fn play_mode_from_string(s: &str) -> PlayMode {
-    match s {
-        "Sequential" => PlayMode::Sequential,
-        "SingleLoop" => PlayMode::SingleLoop,
-        "Shuffle" => PlayMode::Shuffle,
-        _ => PlayMode::ListLoop,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,17 +512,23 @@ mod tests {
 
     #[test]
     fn test_play_mode_conversion() {
-        assert_eq!(play_mode_to_string(PlayMode::Sequential), "Sequential");
-        assert_eq!(play_mode_to_string(PlayMode::ListLoop), "ListLoop");
-        assert_eq!(play_mode_to_string(PlayMode::SingleLoop), "SingleLoop");
-        assert_eq!(play_mode_to_string(PlayMode::Shuffle), "Shuffle");
+        assert_eq!(PlayMode::Sequential.to_config_string(), "Sequential");
+        assert_eq!(PlayMode::ListLoop.to_config_string(), "ListLoop");
+        assert_eq!(PlayMode::SingleLoop.to_config_string(), "SingleLoop");
+        assert_eq!(PlayMode::Shuffle.to_config_string(), "Shuffle");
 
-        assert_eq!(play_mode_from_string("Sequential"), PlayMode::Sequential);
-        assert_eq!(play_mode_from_string("ListLoop"), PlayMode::ListLoop);
-        assert_eq!(play_mode_from_string("SingleLoop"), PlayMode::SingleLoop);
-        assert_eq!(play_mode_from_string("Shuffle"), PlayMode::Shuffle);
         assert_eq!(
-            play_mode_from_string("Invalid"),
+            PlayMode::from_config_str("Sequential"),
+            PlayMode::Sequential
+        );
+        assert_eq!(PlayMode::from_config_str("ListLoop"), PlayMode::ListLoop);
+        assert_eq!(
+            PlayMode::from_config_str("SingleLoop"),
+            PlayMode::SingleLoop
+        );
+        assert_eq!(PlayMode::from_config_str("Shuffle"), PlayMode::Shuffle);
+        assert_eq!(
+            PlayMode::from_config_str("Invalid"),
             PlayMode::ListLoop // 默认值
         );
     }

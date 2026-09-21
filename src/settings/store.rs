@@ -105,22 +105,11 @@ pub fn save_settings(data_dir: &Path, s: &AppSettings) -> std::io::Result<()> {
 }
 
 pub fn play_mode_to_string(m: PlayMode) -> String {
-    match m {
-        PlayMode::Sequential => "Sequential",
-        PlayMode::ListLoop => "ListLoop",
-        PlayMode::SingleLoop => "SingleLoop",
-        PlayMode::Shuffle => "Shuffle",
-    }
-    .to_owned()
+    m.to_config_string().to_owned()
 }
 
 pub fn play_mode_from_string(s: &str) -> PlayMode {
-    match s {
-        "Sequential" => PlayMode::Sequential,
-        "SingleLoop" => PlayMode::SingleLoop,
-        "Shuffle" => PlayMode::Shuffle,
-        _ => PlayMode::ListLoop,
-    }
+    PlayMode::from_config_str(s)
 }
 
 fn settings_path(data_dir: &Path) -> PathBuf {

@@ -208,6 +208,32 @@ pub enum PlayMode {
     Shuffle,
 }
 
+impl PlayMode {
+    /// 序列化到 settings.json / player_state.json 的稳定字符串（两处持久化共用，勿各自复制）
+    pub fn to_config_string(self) -> &'static str {
+        match self {
+            PlayMode::Sequential => "Sequential",
+            PlayMode::ListLoop => "ListLoop",
+            PlayMode::SingleLoop => "SingleLoop",
+            PlayMode::Shuffle => "Shuffle",
+        }
+    }
+
+    /// 解析持久化字符串；未知值告警并回退列表循环（与历史行为一致）
+    pub fn from_config_str(s: &str) -> PlayMode {
+        match s {
+            "Sequential" => PlayMode::Sequential,
+            "ListLoop" => PlayMode::ListLoop,
+            "SingleLoop" => PlayMode::SingleLoop,
+            "Shuffle" => PlayMode::Shuffle,
+            other => {
+                tracing::warn!(mode = other, "未知播放模式字符串，回退列表循环");
+                PlayMode::ListLoop
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct App {
     pub view: View,
