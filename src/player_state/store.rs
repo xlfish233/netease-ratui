@@ -343,6 +343,7 @@ pub fn apply_snapshot_to_app(
         songs,
         snapshot.player.play_queue.order.clone(),
         snapshot.player.play_queue.cursor,
+        snapshot.player.play_song_id,
     ) {
         tracing::warn!(
             order_len = snapshot.player.play_queue.order.len(),
@@ -981,6 +982,7 @@ mod tests {
             ],
             vec![1, 0, 2],
             Some(1),
+            None,
         );
         assert!(restored);
 

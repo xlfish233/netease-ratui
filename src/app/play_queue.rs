@@ -106,7 +106,18 @@ impl PlayQueue {
         self.cursor = Some((pos + 1) % len);
     }
 
-    pub fn restore(&mut self, songs: Vec<Song>, order: Vec<usize>, cursor: Option<usize>) -> bool {
+    /// 从持久化数据恢复播放队列，返回持久化的顺序是否有效。
+    ///
+    /// `current_song_id`：上次播放的歌曲 id。仅当 `order` 损坏回退自然
+    /// 顺序时用于重新定位当前歌（原 cursor 位置在回退后指向的已是另一首）；
+    /// 找不到对应歌曲或为 None 时当前歌置空。
+    pub fn restore(
+        &mut self,
+        songs: Vec<Song>,
+        order: Vec<usize>,
+        cursor: Option<usize>,
+        current_song_id: Option<i64>,
+    ) -> bool {
         self.songs = songs;
         let len = self.songs.len();
         if len == 0 {
@@ -121,7 +132,11 @@ impl PlayQueue {
         } else {
             (0..len).collect()
         };
-        self.cursor = cursor.filter(|&pos| pos < self.order.len());
+        self.cursor = if valid_order {
+            cursor.filter(|&pos| pos < self.order.len())
+        } else {
+            current_song_id.and_then(|song_id| self.songs.iter().position(|s| s.id == song_id))
+        };
         valid_order
     }
 
@@ -145,6 +160,8 @@ impl PlayQueue {
                 self.order.get(next).copied()
             }
             PlayMode::Shuffle => {
+                // 整轮回绕时真实行为是 next_index 重新洗牌（&self 无法预演），
+                // 这里返回 order[0] 仅作近似预览，可能与实际下一首不一致
                 let next = if pos + 1 < len { pos + 1 } else { 0 };
                 self.order.get(next).copied()
             }
@@ -175,9 +192,24 @@ impl PlayQueue {
                 self.order.get(next).copied()
             }
             PlayMode::Shuffle => {
-                let next = if pos + 1 < len { pos + 1 } else { 0 };
-                self.cursor = Some(next);
-                self.order.get(next).copied()
+                if pos + 1 < len {
+                    let next = pos + 1;
+                    self.cursor = Some(next);
+                    self.order.get(next).copied()
+                } else {
+                    // 整轮播完：排除刚播完的歌后重新洗牌，
+                    // 新序列 = [刚播完的歌] ++ 其余歌的洗牌结果，
+                    // 游标置 0，返回新序列第 2 首——下一首必然不是刚播完的
+                    // 那首（仅一首歌时无歌可换，继续返回该歌）
+                    let current = self.order[pos];
+                    let mut rest: Vec<usize> = (0..len).filter(|&i| i != current).collect();
+                    rest.shuffle(&mut rand::thread_rng());
+                    self.order.clear();
+                    self.order.push(current);
+                    self.order.extend(rest);
+                    self.cursor = Some(0);
+                    self.order.get(1).or_else(|| self.order.first()).copied()
+                }
             }
         }
     }
@@ -214,6 +246,12 @@ impl PlayQueue {
         if matches!(self.mode, PlayMode::Shuffle) {
             self.order.shuffle(&mut rand::thread_rng());
         }
+        // 未指定起始歌且原本就没有当前歌（如顺序播放结束后 clear_cursor，
+        // 再按模式键触发 set_mode）时保持无当前歌状态，
+        // 避免把歌 0 误标为「正在播放」
+        if start_index.is_none() && self.cursor.is_none() {
+            return;
+        }
         let start = start_index.unwrap_or(0).min(len.saturating_sub(1));
         let pos = self.order.iter().position(|&i| i == start).unwrap_or(0);
         self.cursor = Some(pos);
@@ -232,5 +270,117 @@ impl PlayQueue {
             seen[idx] = true;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: i64) -> Song {
+        Song {
+            id,
+            name: format!("Song {id}"),
+            artists: "Artist".to_string(),
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn shuffle_wrap_reshuffles_and_never_replays_just_finished_song() {
+        let mut q = PlayQueue::new(PlayMode::Shuffle);
+        q.set_songs(vec![song(0), song(1), song(2), song(3)], Some(0));
+        assert!(PlayQueue::is_valid_order(q.order(), 4));
+
+        // 前进到洗牌序列最后一个位置（途中 pos+1 < len，不会触发回绕）
+        while q.cursor_pos() != Some(3) {
+            let next = q.next_index().expect("未到末尾前必有下一首");
+            assert!(q.set_current_index(next)); // 模拟调用方：播放返回的歌
+        }
+        let ended = q.current_index().unwrap();
+
+        // 播满一圈后的下一次（回绕）：重新洗牌，下一首必不是刚播完的
+        let after_wrap = q.next_index().expect("回绕仍应有下一首");
+        assert_ne!(after_wrap, ended);
+        // 重洗后仍是含全部下标的合法排列，且新序列以刚播完的歌开头
+        assert!(PlayQueue::is_valid_order(q.order(), 4));
+        assert_eq!(q.order()[0], ended);
+        assert_eq!(q.order().get(1).copied(), Some(after_wrap));
+        assert_eq!(q.cursor_pos(), Some(0));
+    }
+
+    #[test]
+    fn shuffle_single_song_wrap_still_returns_that_song() {
+        let mut q = PlayQueue::new(PlayMode::Shuffle);
+        q.set_songs(vec![song(7)], Some(0));
+        // 只有一首歌时无歌可换，回绕只能继续返回它
+        assert_eq!(q.next_index(), Some(0));
+        assert_eq!(q.next_index(), Some(0));
+    }
+
+    #[test]
+    fn set_mode_after_clear_cursor_keeps_cursor_none() {
+        let mut q = PlayQueue::new(PlayMode::Sequential);
+        q.set_songs(vec![song(1), song(2), song(3)], Some(1));
+        q.clear_cursor(); // 顺序播放结束后调用方会清掉当前歌
+
+        q.set_mode(PlayMode::Shuffle);
+        assert!(q.cursor_pos().is_none());
+        assert!(q.current().is_none());
+        assert!(PlayQueue::is_valid_order(q.order(), 3)); // 顺序仍重建为合法排列
+
+        q.set_mode(PlayMode::ListLoop);
+        assert!(q.cursor_pos().is_none());
+    }
+
+    #[test]
+    fn set_songs_with_explicit_start_still_sets_cursor() {
+        let mut q = PlayQueue::new(PlayMode::Sequential);
+        q.set_songs(vec![song(1), song(2), song(3), song(4)], Some(2));
+        assert_eq!(q.current_index(), Some(2));
+
+        q.clear_cursor();
+        q.set_songs(vec![song(5), song(6)], Some(1));
+        assert_eq!(q.current_index(), Some(1));
+    }
+
+    #[test]
+    fn restore_invalid_order_locates_cursor_by_current_song_id() {
+        let mut q = PlayQueue::new(PlayMode::ListLoop);
+        // 损坏的 order（重复下标）→ 回退自然顺序，并按歌曲 id 定位当前歌
+        let ok = q.restore(
+            vec![song(10), song(20), song(30)],
+            vec![0, 0, 1],
+            Some(2),
+            Some(20),
+        );
+        assert!(!ok);
+        assert_eq!(q.order(), &[0, 1, 2]);
+        assert_eq!(q.current_index(), Some(1));
+
+        // 未知歌曲 id → 当前歌置空
+        let ok = q.restore(vec![song(10), song(20)], vec![9, 9], Some(0), Some(999));
+        assert!(!ok);
+        assert!(q.cursor_pos().is_none());
+
+        // current_song_id 为 None → 当前歌置空
+        let ok = q.restore(vec![song(10), song(20)], vec![9, 9], Some(0), None);
+        assert!(!ok);
+        assert!(q.cursor_pos().is_none());
+    }
+
+    #[test]
+    fn restore_valid_order_keeps_stored_cursor() {
+        let mut q = PlayQueue::new(PlayMode::Shuffle);
+        let ok = q.restore(
+            vec![song(10), song(20), song(30)],
+            vec![2, 0, 1],
+            Some(1),
+            Some(30), // 合法路径不受 song_id 影响
+        );
+        assert!(ok);
+        assert_eq!(q.order(), &[2, 0, 1]);
+        assert_eq!(q.cursor_pos(), Some(1));
+        assert_eq!(q.current_index(), Some(0));
     }
 }
