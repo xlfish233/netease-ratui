@@ -25,7 +25,7 @@ impl Default for NeteaseClientConfig {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ClientState {
     pub cookies: HashMap<String, String>,
     pub device_id: Option<String>,

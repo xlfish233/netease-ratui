@@ -13,17 +13,41 @@ use cookie::{cookie_obj_to_string, create_header_cookie, process_cookie_object, 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, SET_COOKIE, USER_AGENT};
 use serde_json::{Value, json};
 use std::fs;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use types::{UA_API_IPHONE, UA_LINUX, UA_WEAPI_PC};
 
-#[derive(Debug)]
+/// 可廉价克隆共享的 API 客户端句柄：`reqwest::Client` 与 `Arc<RwLock<ClientState>>`
+/// 内部都是 Arc，clone 只是引用计数递增，可安全交给并发任务各自持有。
+///
+/// # 锁纪律（红线）
+/// `state` 用 std RwLock（不用 tokio 锁：临界区纯内存且极短），**任何 guard 的
+/// 生命周期都严禁跨越 .await 点**——async 任务持锁挂起会阻塞其它任务抢锁，
+/// 甚至卡死 tokio 工作线程。正确姿势：进方法先短锁取 cookie 快照（或完成写入）
+/// → 立即 drop guard → 再发起 await 网络；响应回来后再短锁写 Set-Cookie。
+#[derive(Clone, Debug)]
 pub struct NeteaseClient {
     http: reqwest::Client,
     pub cfg: NeteaseClientConfig,
-    pub state: ClientState,
+    pub state: Arc<RwLock<ClientState>>,
+    /// 串行化 netease_state.json 落盘：先拿此锁再取 state 快照再写文件，
+    /// 保证「快照→写文件」整体有序，防止并发任务的旧快照覆盖新状态
+    ///（如登出后被并发搜索任务的旧快照把 cookie 写回来）。
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl NeteaseClient {
+    /// 读锁。锁中毒直接取回内部数据：临界区极短且无跨锁不变量，
+    /// 恢复比 panic 传播更安全（与 audio_worker/streaming.rs 的约定一致）。
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, ClientState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 写锁，中毒处理同 [`Self::read_state`]
+    fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, ClientState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new(cfg: NeteaseClientConfig) -> Result<Self, NeteaseError> {
         fs::create_dir_all(&cfg.data_dir).map_err(NeteaseError::Io)?;
 
@@ -35,32 +59,49 @@ impl NeteaseClient {
             .build()
             .map_err(NeteaseError::Reqwest)?;
 
-        let mut client = Self {
+        let client = Self {
             http,
-            state: config::load_state(&cfg.data_dir)?,
+            state: Arc::new(RwLock::new(config::load_state(&cfg.data_dir)?)),
+            save_lock: Arc::new(Mutex::new(())),
             cfg,
         };
 
-        if client.state.device_id.is_none() {
-            client.state.device_id = Some(util::generate_device_id());
+        // device_id 缺失则补生成并落盘（短写锁；guard drop 后才落盘）
+        let need_save = {
+            let mut st = client.write_state();
+            if st.device_id.is_none() {
+                st.device_id = Some(util::generate_device_id());
+                true
+            } else {
+                false
+            }
+        };
+        if need_save {
             client.save_state()?;
         }
 
         Ok(client)
     }
 
-    fn device_id(&self) -> &str {
-        self.state.device_id.as_deref().unwrap_or("UNKNOWN")
+    fn device_id(&self) -> String {
+        self.read_state()
+            .device_id
+            .clone()
+            .unwrap_or_else(|| "UNKNOWN".to_owned())
     }
 
+    /// 持久化会话状态。文件 IO 在 state 锁外执行；先拿 save_lock 再取快照，
+    /// 使「快照→写文件」整体串行（锁序恒为 save_lock → state.read，无反向路径）。
     fn save_state(&self) -> Result<(), NeteaseError> {
-        config::save_state(&self.cfg.data_dir, &self.state)
+        let _file_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = self.read_state().clone();
+        config::save_state(&self.cfg.data_dir, &snapshot)
     }
 
     // ========== Auth Methods ==========
 
     pub fn is_logged_in(&self) -> bool {
-        self.state
+        self.read_state()
             .cookies
             .get("MUSIC_U")
             .is_some_and(|v| !v.trim().is_empty())
@@ -68,7 +109,7 @@ impl NeteaseClient {
 
     #[allow(dead_code)]
     pub fn cookie_string(&self) -> String {
-        self.state
+        self.read_state()
             .cookies
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
@@ -76,19 +117,27 @@ impl NeteaseClient {
             .join("; ")
     }
 
-    pub async fn ensure_anonymous(&mut self) -> Result<(), NeteaseError> {
-        if self.is_logged_in() {
-            return Ok(());
-        }
-        if self.state.cookies.contains_key("MUSIC_A") {
-            return Ok(());
+    pub async fn ensure_anonymous(&self) -> Result<(), NeteaseError> {
+        // 短读锁做检查，guard 在任何 await 之前 drop
+        {
+            let st = self.read_state();
+            if st
+                .cookies
+                .get("MUSIC_U")
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                return Ok(());
+            }
+            if st.cookies.contains_key("MUSIC_A") {
+                return Ok(());
+            }
         }
         self.register_anonymous().await?;
         Ok(())
     }
 
-    pub async fn register_anonymous(&mut self) -> Result<Value, NeteaseError> {
-        let device_id = self.device_id().to_owned();
+    pub async fn register_anonymous(&self) -> Result<Value, NeteaseError> {
+        let device_id = self.device_id();
         let username = util::build_anonymous_username(&device_id);
         self.request(
             "/api/register/anonimous",
@@ -98,7 +147,7 @@ impl NeteaseClient {
         .await
     }
 
-    pub async fn login_qr_key(&mut self) -> Result<Value, NeteaseError> {
+    pub async fn login_qr_key(&self) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         self.request(
             "/api/login/qrcode/unikey",
@@ -112,14 +161,14 @@ impl NeteaseClient {
         use cookie::generate_chain_id;
         let mut url = format!("https://music.163.com/login?codekey={key}");
         if matches!(platform, QrPlatform::Web) {
-            let chain_id = generate_chain_id(&self.state.cookies);
+            let chain_id = generate_chain_id(&self.read_state().cookies);
             url.push_str("&chainId=");
             url.push_str(&chain_id);
         }
         url
     }
 
-    pub async fn login_qr_check(&mut self, key: &str) -> Result<Value, NeteaseError> {
+    pub async fn login_qr_check(&self, key: &str) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         self.request(
             "/api/login/qrcode/client/login",
@@ -129,19 +178,21 @@ impl NeteaseClient {
         .await
     }
 
-    pub fn logout_local(&mut self) -> Result<(), NeteaseError> {
-        self.state.cookies.clear();
+    pub fn logout_local(&self) -> Result<(), NeteaseError> {
+        // 短写锁清空 cookie，guard drop 后再落盘（不能持写锁调 save_state：锁序会反向）
+        self.write_state().cookies.clear();
         self.save_state()?;
         Ok(())
     }
 
     pub async fn set_cookie_and_validate(
-        &mut self,
+        &self,
         music_u: &str,
     ) -> Result<ValidateCookieResult, NeteaseError> {
-        self.state
-            .cookies
-            .insert("MUSIC_U".to_owned(), music_u.to_owned());
+        {
+            let mut st = self.write_state();
+            st.cookies.insert("MUSIC_U".to_owned(), music_u.to_owned());
+        }
         self.save_state()?;
 
         match self.user_account().await {
@@ -161,7 +212,7 @@ impl NeteaseClient {
             }
             Err(e) => match classify_validation_failure(&e) {
                 ValidationFailure::Auth => {
-                    self.state.cookies.remove("MUSIC_U");
+                    self.write_state().cookies.remove("MUSIC_U");
                     self.save_state()?;
                     Err(NeteaseError::CookieValidationFailed(format!(
                         "Cookie 验证失败: {e}"
@@ -181,7 +232,7 @@ impl NeteaseClient {
     // ========== API Methods ==========
 
     pub async fn cloudsearch(
-        &mut self,
+        &self,
         keywords: &str,
         kind: i64,
         limit: i64,
@@ -202,7 +253,7 @@ impl NeteaseClient {
         .await
     }
 
-    pub async fn song_url(&mut self, ids: &[i64], br: i64) -> Result<Value, NeteaseError> {
+    pub async fn song_url(&self, ids: &[i64], br: i64) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         let ids_str = serde_json::to_string(ids).map_err(NeteaseError::Serde)?;
         self.request(
@@ -213,7 +264,7 @@ impl NeteaseClient {
         .await
     }
 
-    pub async fn lyric(&mut self, id: i64) -> Result<Value, NeteaseError> {
+    pub async fn lyric(&self, id: i64) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         self.request(
             "/api/song/lyric",
@@ -230,14 +281,14 @@ impl NeteaseClient {
         .await
     }
 
-    pub async fn user_account(&mut self) -> Result<Value, NeteaseError> {
+    pub async fn user_account(&self) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         self.request("/api/nuser/account/get", json!({}), CryptoMode::Weapi)
             .await
     }
 
     pub async fn user_playlist(
-        &mut self,
+        &self,
         uid: i64,
         limit: i64,
         offset: i64,
@@ -256,7 +307,7 @@ impl NeteaseClient {
         .await
     }
 
-    pub async fn playlist_detail(&mut self, id: i64) -> Result<Value, NeteaseError> {
+    pub async fn playlist_detail(&self, id: i64) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         self.request(
             "/api/v6/playlist/detail",
@@ -270,7 +321,7 @@ impl NeteaseClient {
         .await
     }
 
-    pub async fn song_detail_by_ids(&mut self, ids: &[i64]) -> Result<Value, NeteaseError> {
+    pub async fn song_detail_by_ids(&self, ids: &[i64]) -> Result<Value, NeteaseError> {
         self.ensure_anonymous().await?;
         let c = ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>();
         let c = serde_json::to_string(&c).map_err(NeteaseError::Serde)?;
@@ -281,7 +332,7 @@ impl NeteaseClient {
     // ========== Request Methods ==========
 
     async fn request(
-        &mut self,
+        &self,
         uri: &str,
         mut data: Value,
         crypto: CryptoMode,
@@ -296,7 +347,13 @@ impl NeteaseClient {
             HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
 
-        let mut cookie = process_cookie_object(&self.state.cookies, self.device_id(), uri);
+        // 短读锁取 cookies+device_id 快照后立即放锁；之后全程无锁直到 await 网络
+        let (cookies_snapshot, device_id) = {
+            let st = self.read_state();
+            (st.cookies.clone(), st.device_id.clone())
+        };
+        let device_id = device_id.as_deref().unwrap_or("UNKNOWN");
+        let mut cookie = process_cookie_object(&cookies_snapshot, device_id, uri);
 
         let (url, form, _should_return_early) = match crypto {
             CryptoMode::Weapi => {
@@ -341,14 +398,15 @@ impl NeteaseClient {
             CryptoMode::Eapi => {
                 use cookie::build_eapi_header;
                 headers.insert(USER_AGENT, HeaderValue::from_static(UA_API_IPHONE));
-                let header = build_eapi_header(&cookie, self.device_id());
+                let header = build_eapi_header(&cookie, device_id);
                 let header_cookie = create_header_cookie(&header);
 
                 data.as_object_mut()
                     .ok_or(NeteaseError::BadInput("data 必须是 JSON object"))?
                     .insert("header".to_owned(), json!(header));
 
-                self.state.cookies.insert(
+                // 回写 os cookie：短写锁，不跨任何 await
+                self.write_state().cookies.insert(
                     "os".to_owned(),
                     cookie.get("os").cloned().unwrap_or_else(|| "pc".to_owned()),
                 );
@@ -381,7 +439,7 @@ impl NeteaseClient {
     }
 
     async fn send(
-        &mut self,
+        &self,
         url: String,
         uri: &str,
         headers: HeaderMap,
@@ -432,8 +490,15 @@ impl NeteaseClient {
         let body: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()));
 
-        update_cookies(&mut self.state.cookies, &set_cookies);
-        self.save_state()?;
+        // 服务端 Set-Cookie 写回：短写锁更新内存，guard drop 后再落盘。
+        // 无 Set-Cookie 时状态未变，跳过落盘（也避免并发任务重复写同一文件）
+        if !set_cookies.is_empty() {
+            {
+                let mut st = self.write_state();
+                update_cookies(&mut st.cookies, &set_cookies);
+            }
+            self.save_state()?;
+        }
 
         // 业务码校验：HTTP 200 但 body 携带错误码（如 -460 反作弊、301 未登录）时
         // 不能当成功解析，否则会得到「搜索无结果/歌单为空」的假象
@@ -528,8 +593,11 @@ mod tests {
 
         let client = NeteaseClient::new(test_cfg(dir.path()));
         let client = client.expect("损坏的 state 文件不应导致 NeteaseClient::new 失败");
-        assert!(client.state.cookies.is_empty());
-        assert!(client.state.device_id.is_some(), "应重新生成 device_id");
+        assert!(client.read_state().cookies.is_empty());
+        assert!(
+            client.read_state().device_id.is_some(),
+            "应重新生成 device_id"
+        );
     }
 
     #[test]
@@ -537,10 +605,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let client = NeteaseClient::new(test_cfg(dir.path())).unwrap();
-        assert!(client.state.device_id.is_some());
+        assert!(client.read_state().device_id.is_some());
 
         let reloaded = config::load_state(dir.path()).unwrap();
-        assert_eq!(reloaded.device_id, client.state.device_id);
+        assert_eq!(reloaded.device_id, client.read_state().device_id.clone());
     }
     #[test]
     fn api_code_gate_accepts_200_and_missing_code() {
@@ -656,28 +724,28 @@ mod tests {
     #[test]
     fn is_logged_in_requires_non_empty_music_u() {
         let dir = tempfile::tempdir().unwrap();
-        let mut client = NeteaseClient::new(test_cfg(dir.path())).unwrap();
+        let client = NeteaseClient::new(test_cfg(dir.path())).unwrap();
 
         client
-            .state
+            .write_state()
             .cookies
             .insert("MUSIC_U".to_owned(), "token".to_owned());
         assert!(client.is_logged_in());
 
         // 空值（服务端删除指令被 update_cookies 落库后不应出现，但防御性判断）
         client
-            .state
+            .write_state()
             .cookies
             .insert("MUSIC_U".to_owned(), String::new());
         assert!(!client.is_logged_in(), "空 MUSIC_U 不应视为已登录");
 
         client
-            .state
+            .write_state()
             .cookies
             .insert("MUSIC_U".to_owned(), "   ".to_owned());
         assert!(!client.is_logged_in(), "纯空白 MUSIC_U 不应视为已登录");
 
-        client.state.cookies.remove("MUSIC_U");
+        client.write_state().cookies.remove("MUSIC_U");
         assert!(!client.is_logged_in());
     }
 }
