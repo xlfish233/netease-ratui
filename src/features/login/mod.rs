@@ -1,3 +1,4 @@
+use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App,
     effects::CoreEffects,
@@ -8,18 +9,19 @@ use crate::core::prelude::{
 use crate::core::utils;
 
 /// 处理登录相关的 AppCommand
-/// 返回 true 表示命令已处理，false 表示需要 continue
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是登录命令，交由级联后续 handler
 pub async fn handle_login_command(
     cmd: AppCommand,
     app: &mut App,
     req_id: &mut u64,
     request_tracker: &mut RequestTracker<RequestKey>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match cmd {
         AppCommand::LoginGenerateQr => {
             if app.logged_in {
-                return true; // 已登录，需要 continue
+                return FeatureOutcome::Handled; // 已登录：无需生成二维码，命令仍由本 handler 消费
             }
             app.login_status = "正在生成二维码...".to_owned();
             effects.emit_state(app);
@@ -52,7 +54,7 @@ pub async fn handle_login_command(
             if music_u.is_empty() {
                 app.login_status = "请输入 MUSIC_U 值".to_owned();
                 effects.emit_state(app);
-                return true; // 空输入，需要 continue
+                return FeatureOutcome::Handled; // 空输入：仅提示，命令已消费
             }
             app.login_status = "正在验证 Cookie...".to_owned();
             effects.emit_state(app);
@@ -65,20 +67,23 @@ pub async fn handle_login_command(
                 "NeteaseActor 通道已关闭：LoginSetCookie 发送失败",
             );
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    false
+    // 匹配到登录命令并执行完毕即已消费（旧编码此处返回 false，是早期循环
+    // 结构「需要 continue」语义的残迹，唯一调用方从不读取该值）
+    FeatureOutcome::Handled
 }
 
 /// 处理登录相关的 NeteaseEvent
-/// 返回 true 表示事件已处理，false 表示需要跳过
+/// 返回 [`FeatureOutcome::Handled`] 表示事件已处理；[`FeatureOutcome::NotMine`]
+/// 表示 req_id 过期或事件与本 handler 无关，交由级联后续 handler
 pub async fn handle_login_event(
     evt: &NeteaseEvent,
     app: &mut App,
     req_id: &mut u64,
     request_tracker: &mut RequestTracker<RequestKey>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match evt {
         NeteaseEvent::ClientReady {
             req_id: evt_req_id,
@@ -99,12 +104,12 @@ pub async fn handle_login_event(
                 app.login_status = "按 l 生成二维码；q 退出；Tab 切换页面".to_owned();
                 effects.emit_state(app);
             }
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::LoginQrKey { req_id: id, unikey } => {
             if !request_tracker.accept(&RequestKey::LoginQrKey, *id) {
                 tracing::debug!(req_id = id, "LoginQrKey 响应过期，丢弃");
-                return false;
+                return FeatureOutcome::NotMine;
             }
             app.login_unikey = Some(unikey.clone());
             app.login_qr_url = Some(format!("https://music.163.com/login?codekey={unikey}"));
@@ -112,12 +117,12 @@ pub async fn handle_login_event(
             app.login_status = "请用网易云 APP 扫码；扫码后会自动轮询状态".to_owned();
             app.logged_in = false;
             effects.emit_state(app);
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::LoginQrStatus { req_id: id, status } => {
             if !request_tracker.accept(&RequestKey::LoginQrPoll, *id) {
                 tracing::debug!(req_id = id, "LoginQrStatus 响应过期，丢弃");
-                return false;
+                return FeatureOutcome::NotMine;
             }
             if status.logged_in {
                 app.logged_in = true;
@@ -140,7 +145,7 @@ pub async fn handle_login_event(
                 app.login_status = format!("扫码状态 code={} {}", status.code, status.message);
                 effects.emit_state(app);
             }
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::LoginCookieSet {
             req_id: id,
@@ -149,7 +154,7 @@ pub async fn handle_login_event(
         } => {
             if !request_tracker.accept(&RequestKey::LoginSetCookie, *id) {
                 tracing::debug!(req_id = id, "LoginCookieSet 响应过期，丢弃");
-                return false;
+                return FeatureOutcome::NotMine;
             }
             if *success {
                 app.login_cookie_input.clear();
@@ -172,7 +177,7 @@ pub async fn handle_login_event(
                     "Cookie 验证失败: {message}"
                 )));
             }
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::Account {
             req_id: id,
@@ -180,7 +185,7 @@ pub async fn handle_login_event(
         } => {
             if !request_tracker.accept(&RequestKey::Account, *id) {
                 tracing::debug!(req_id = id, "Account 响应过期，丢弃");
-                return false;
+                return FeatureOutcome::NotMine;
             }
             app.account_uid = Some(account.uid);
             app.account_nickname = Some(account.nickname.clone());
@@ -196,9 +201,9 @@ pub async fn handle_login_event(
                 },
                 "NeteaseActor 通道已关闭：UserPlaylists 发送失败",
             );
-            true
+            FeatureOutcome::Handled
         }
-        _ => false,
+        _ => FeatureOutcome::NotMine,
     }
 }
 
@@ -236,6 +241,7 @@ mod tests {
     use super::handle_login_event;
     use crate::app::App;
     use crate::core::CoreEffects;
+    use crate::core::FeatureOutcome;
     use crate::core::infra::{RequestKey, RequestTracker};
     use crate::domain::model::LoginStatus;
     use crate::netease::actor::NeteaseEvent;
@@ -244,7 +250,7 @@ mod tests {
         app: &mut App,
         tracker: &mut RequestTracker<RequestKey>,
         status: LoginStatus,
-    ) -> bool {
+    ) -> FeatureOutcome {
         let mut req_id = 1u64;
         let id = tracker.issue(RequestKey::LoginQrPoll, || {
             crate::core::utils::next_id(&mut req_id)
@@ -279,7 +285,7 @@ mod tests {
         )
         .await;
 
-        assert!(handled);
+        assert!(matches!(handled, FeatureOutcome::Handled));
         // unikey 必须被清掉，否则轮询定时器会拿死 key 永久轮询
         assert!(app.login_unikey.is_none());
         assert_eq!(app.login_status, "二维码已过期，按 l 重新生成");
@@ -304,7 +310,7 @@ mod tests {
         )
         .await;
 
-        assert!(handled);
+        assert!(matches!(handled, FeatureOutcome::Handled));
         assert!(app.logged_in);
         assert_eq!(app.login_status, "登录成功");
         assert_eq!(app.view, crate::app::View::Playlists);

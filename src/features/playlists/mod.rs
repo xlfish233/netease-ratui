@@ -1,5 +1,6 @@
 use crate::app::{PlaylistMode, PlaylistPreload, PreloadStatus};
 
+use crate::core::FeatureOutcome;
 use crate::core::infra::{NextSongCacheManager, PreloadManager, RequestKey, RequestTracker};
 use crate::core::prelude::{
     app::App, effects::CoreEffects, messages::AppCommand, netease::NeteaseCommand,
@@ -14,7 +15,8 @@ pub use tracks::PlaylistTracksLoad;
 const PAGE_SIZE: usize = 10;
 
 /// 处理歌单相关的 AppCommand
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是歌单命令，交由级联后续 handler
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_playlists_command(
     cmd: AppCommand,
@@ -26,7 +28,7 @@ pub async fn handle_playlists_command(
     preload_mgr: &mut PreloadManager,
     effects: &mut CoreEffects,
     next_song_cache: &mut NextSongCacheManager,
-) -> bool {
+) -> FeatureOutcome {
     match cmd {
         AppCommand::PlaylistsMoveUp => {
             if app.playlists_selected > 0 {
@@ -84,7 +86,7 @@ pub async fn handle_playlists_command(
             if matches!(app.playlist_mode, PlaylistMode::List) {
                 let Some(playlist_id) = app.playlists.get(app.playlists_selected).map(|p| p.id)
                 else {
-                    return true;
+                    return FeatureOutcome::Handled;
                 };
 
                 // 新增：检查前的日志
@@ -127,7 +129,7 @@ pub async fn handle_playlists_command(
                             app.playlist_tracks.len()
                         );
                         effects.emit_state(app);
-                        return true;
+                        return FeatureOutcome::Handled;
                     }
                 }
 
@@ -233,31 +235,34 @@ pub async fn handle_playlists_command(
                 });
             }
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    true
+
+    FeatureOutcome::Handled
 }
 
 /// 处理歌单列表 Back 命令
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示已在 Playlists 视图内消费 Back（回到列表模式）；
+/// [`FeatureOutcome::NotMine`] 表示当前不在 Playlists 视图，Back 与本 handler 无关
 pub async fn handle_playlists_back_command(
     cmd: AppCommand,
     app: &mut App,
     playlist_tracks_loader: &mut Option<PlaylistTracksLoad>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     if matches!(cmd, AppCommand::Back) && matches!(app.view, crate::app::View::Playlists) {
         app.playlist_mode = PlaylistMode::List;
         *playlist_tracks_loader = None;
         refresh_playlist_list_status(app);
         effects.emit_state(app);
-        return true;
+        return FeatureOutcome::Handled;
     }
-    false
+    FeatureOutcome::NotMine
 }
 
 /// 处理歌单相关的 NeteaseEvent::Playlists
-/// 返回 true 表示事件已处理，false 表示 req_id 不匹配
+/// 返回 [`FeatureOutcome::NotMine`] 表示 req_id 过期/不匹配，交由级联后续 handler；
+/// 其余情形已消费，返回 [`FeatureOutcome::Handled`]
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_playlists_event(
     req_id: u64,
@@ -268,10 +273,10 @@ pub async fn handle_playlists_event(
     effects: &mut CoreEffects,
     next_req_id: &mut u64,
     preload_count: usize,
-) -> bool {
+) -> FeatureOutcome {
     let key = RequestKey::Playlists;
     if !request_tracker.accept(&key, req_id) {
-        return false;
+        return FeatureOutcome::NotMine;
     }
     app.playlists = playlists;
     app.playlists_selected = app
@@ -301,11 +306,13 @@ pub async fn handle_playlists_event(
 
     refresh_playlist_list_status(app);
     effects.emit_state(app);
-    true
+    FeatureOutcome::Handled
 }
 
-/// 处理歌单详情相关的事件（PlaylistTrackIds）
-/// 返回 Some(true) 表示已处理且应 continue，Some(false) 表示未处理，None 表示 req_id 不匹配
+/// 处理歌单详情相关的事件（PlaylistTrackIds，用户主动打开歌单的加载流程）
+/// 返回 [`FeatureOutcome::Handled`]：已消费——正常推进加载，或该请求属于
+/// 预加载管理器、事件已有归属，两种情形级联都应终止；
+/// [`FeatureOutcome::NotMine`]：req_id 过期/不匹配的迟到响应，丢弃并放行级联
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_playlist_detail_event(
     req_id: u64,
@@ -317,20 +324,21 @@ pub async fn handle_playlist_detail_event(
     preload_mgr: &PreloadManager,
     effects: &mut CoreEffects,
     next_req_id: &mut u64,
-) -> Option<bool> {
-    // 检查是否是预加载管理器的请求
+) -> FeatureOutcome {
+    // 该请求属于预加载管理器：事件已被预加载子系统接管（reducer 层的预加载
+    // 分支在前，正常流程到不了这里，保留作独立调用时的防御），级联终止
     if preload_mgr.owns_req(req_id) {
-        return Some(false); // 由预加载管理器处理
+        return FeatureOutcome::Handled;
     }
 
     let key = RequestKey::PlaylistDetail;
     if !request_tracker.accept(&key, req_id) {
-        return None;
+        return FeatureOutcome::NotMine;
     }
     if ids.is_empty() {
         app.playlists_status = "歌单为空或无法解析".to_owned();
         effects.emit_state(app);
-        return Some(true);
+        return FeatureOutcome::Handled;
     }
 
     app.playlists_status = format!("加载歌单歌曲中... 0/{}", ids.len());
@@ -345,11 +353,14 @@ pub async fn handle_playlist_detail_event(
         req_id: id,
         ids: chunk,
     });
-    Some(true)
+    FeatureOutcome::Handled
 }
 
-/// 处理歌单歌曲批量加载的事件（Songs）
-/// 返回 Some(true) 表示已处理且应 continue，Some(false) 表示未处理
+/// 处理歌单歌曲批量加载的事件（Songs，用户主动打开歌单的分块加载流程）
+/// 返回 [`FeatureOutcome::Handled`]：已消费——推进/完成分块加载，或该请求
+/// 属于预加载管理器、事件已有归属；
+/// [`FeatureOutcome::NotMine`]：过期/无关响应（无进行中的加载流程、inflight
+/// 不匹配、req_id 过期），丢弃并放行级联
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_songs_event(
     req_id: u64,
@@ -360,20 +371,22 @@ pub async fn handle_songs_event(
     preload_mgr: &mut PreloadManager,
     effects: &mut CoreEffects,
     next_req_id: &mut u64,
-) -> Option<bool> {
-    // 检查是否是预加载管理器的请求
+) -> FeatureOutcome {
+    // 该请求属于预加载管理器：事件已被预加载子系统接管（同上，防御分支），级联终止
     if preload_mgr.owns_req(req_id) {
-        return Some(false); // 由预加载管理器处理
+        return FeatureOutcome::Handled;
     }
 
+    // 无进行中的分块加载流程：多半是 Back/切换歌单后迟到的过期分块，丢弃
     let Some(loader) = playlist_tracks_loader.as_mut() else {
-        return Some(false);
+        return FeatureOutcome::NotMine;
     };
+    // 非当前 inflight 分块的响应（上一轮加载的迟到分块），丢弃
     if loader.inflight_req_id != Some(req_id) {
-        return Some(false);
+        return FeatureOutcome::NotMine;
     }
     if !request_tracker.accept(&RequestKey::PlaylistTracks, req_id) {
-        return Some(false);
+        return FeatureOutcome::NotMine;
     }
     loader.inflight_req_id = None;
     loader.songs.extend(songs);
@@ -384,7 +397,7 @@ pub async fn handle_songs_event(
     if loader.is_done() {
         let Some(loader) = playlist_tracks_loader.take() else {
             tracing::warn!("pending_playlist_tracks 丢失（已完成但无法 take）");
-            return Some(true);
+            return FeatureOutcome::Handled;
         };
         let playlist_id = loader.playlist_id;
         let songs = loader.songs;
@@ -414,7 +427,7 @@ pub async fn handle_songs_event(
 
         app.playlists_status = format!("歌曲: {} 首（p 播放）", app.playlist_tracks.len());
         effects.emit_state(app);
-        Some(true)
+        FeatureOutcome::Handled
     } else {
         let id = request_tracker.issue(RequestKey::PlaylistTracks, || utils::next_id(next_req_id));
         let chunk = loader.next_chunk();
@@ -423,7 +436,7 @@ pub async fn handle_songs_event(
             req_id: id,
             ids: chunk,
         });
-        Some(true)
+        FeatureOutcome::Handled
     }
 }
 
@@ -441,5 +454,148 @@ pub fn refresh_playlist_list_status(app: &mut App) {
             s.push_str(&app.preload_summary);
         }
         app.playlists_status = s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlaylistTracksLoad, handle_playlist_detail_event, handle_songs_event};
+    use crate::app::{App, Playlist};
+    use crate::core::infra::{PreloadManager, RequestKey, RequestTracker};
+    use crate::core::{CoreEffects, FeatureOutcome};
+
+    fn song(id: i64) -> crate::domain::model::Song {
+        crate::domain::model::Song {
+            id,
+            name: format!("song-{id}"),
+            artists: "artist".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// 锁定 Songs 事件语义：过期/无关分块响应 → NotMine（旧编码 Some(false)，
+    /// 曾被 reducer 层一律吞成 handled）；当前 inflight 分块 → Handled
+    #[tokio::test]
+    async fn stale_songs_event_is_not_mine() {
+        let mut app = App::default();
+        let mut tracker = RequestTracker::new();
+        let mut effects = CoreEffects::default();
+        let mut preload_mgr = PreloadManager::default();
+        let mut next_req_id = 1u64;
+        let initial_status = app.playlists_status.clone();
+
+        // 无进行中的分块加载流程（如 Back 清掉 loader 后迟到的分块）→ NotMine
+        let mut loader: Option<PlaylistTracksLoad> = None;
+        let outcome = handle_songs_event(
+            999,
+            vec![song(1)],
+            &mut app,
+            &mut tracker,
+            &mut loader,
+            &mut preload_mgr,
+            &mut effects,
+            &mut next_req_id,
+        )
+        .await;
+        assert!(matches!(outcome, FeatureOutcome::NotMine));
+        // 过期响应不得触碰任何状态
+        assert_eq!(app.playlists_status, initial_status);
+
+        let stale_id = tracker.issue(RequestKey::PlaylistTracks, || 1);
+        let fresh_id = tracker.issue(RequestKey::PlaylistTracks, || 2);
+        let mut l = PlaylistTracksLoad::new(5, vec![10, 20]);
+        let _ = l.next_chunk(); // 模拟首块请求已发出（cursor 已覆盖全部 2 首）
+        let mut loader = Some(l);
+
+        // req_id 过期（tracker 待态已被下一轮请求覆盖）→ NotMine
+        loader.as_mut().unwrap().inflight_req_id = Some(stale_id);
+        let outcome = handle_songs_event(
+            stale_id,
+            vec![song(10)],
+            &mut app,
+            &mut tracker,
+            &mut loader,
+            &mut preload_mgr,
+            &mut effects,
+            &mut next_req_id,
+        )
+        .await;
+        assert!(matches!(outcome, FeatureOutcome::NotMine));
+
+        // inflight 不匹配（上一轮加载的迟到分块）→ NotMine
+        let outcome = handle_songs_event(
+            999,
+            vec![song(10)],
+            &mut app,
+            &mut tracker,
+            &mut loader,
+            &mut preload_mgr,
+            &mut effects,
+            &mut next_req_id,
+        )
+        .await;
+        assert!(matches!(outcome, FeatureOutcome::NotMine));
+
+        // 对照：当前 inflight 分块 → Handled（本次分块收齐，完成加载）
+        loader.as_mut().unwrap().inflight_req_id = Some(fresh_id);
+        let outcome = handle_songs_event(
+            fresh_id,
+            vec![song(10), song(20)],
+            &mut app,
+            &mut tracker,
+            &mut loader,
+            &mut preload_mgr,
+            &mut effects,
+            &mut next_req_id,
+        )
+        .await;
+        assert!(matches!(outcome, FeatureOutcome::Handled));
+        assert_eq!(app.playlists_status, "歌曲: 2 首（p 播放）");
+        assert_eq!(app.playlist_tracks.len(), 2);
+    }
+
+    /// 锁定 PlaylistTrackIds 预加载接管分支：属于预加载管理器的请求 → Handled
+    /// （旧编码 Some(false)「由预加载管理器处理」，级联应终止而非放行）
+    #[tokio::test]
+    async fn preload_owned_detail_event_is_handled() {
+        let mut app = App {
+            playlists: vec![Playlist {
+                id: 5,
+                name: "预加载目标歌单".to_owned(),
+                track_count: 0,
+                special_type: 0,
+            }],
+            ..Default::default()
+        };
+        let mut preload_mgr = PreloadManager::default();
+        let mut tracker = RequestTracker::new();
+        let mut loader: Option<PlaylistTracksLoad> = None;
+        let mut effects = CoreEffects::default();
+        let mut req_id = 1u64;
+
+        preload_mgr
+            .start_for_playlists(&mut app, &mut effects, &mut req_id, 1)
+            .await;
+        // start_for_playlists 经 next_id 从 1 起发出首个预加载请求 → rid = 1
+        let rid = 1;
+        assert!(preload_mgr.owns_req(rid), "预加载管理器应已登记该请求");
+
+        let outcome = handle_playlist_detail_event(
+            rid,
+            5,
+            vec![1, 2],
+            &mut app,
+            &mut tracker,
+            &mut loader,
+            &preload_mgr,
+            &mut effects,
+            &mut req_id,
+        )
+        .await;
+
+        // 预加载管理器已接管该请求：事件已有归属，级联终止；
+        // 用户发起的详情加载流程不得被误启动（状态保持默认）
+        assert!(matches!(outcome, FeatureOutcome::Handled));
+        assert_eq!(app.playlists_status, "等待登录后加载歌单");
     }
 }

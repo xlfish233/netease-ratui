@@ -1,4 +1,5 @@
 use super::{CoreState, UiAction};
+use crate::core::FeatureOutcome;
 use crate::core::effects::CoreEffects;
 use crate::features::search as search_handlers;
 use crate::messages::app::AppCommand;
@@ -41,7 +42,7 @@ pub async fn handle_netease_event(
     evt: &NeteaseEvent,
     state: &mut CoreState,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match evt {
         NeteaseEvent::SearchSongs { req_id, songs } => {
             search_handlers::handle_search_songs_event(
@@ -63,13 +64,14 @@ pub async fn handle_netease_event(
             )
             .await
         }
-        _ => false,
+        _ => FeatureOutcome::NotMine,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::handle_ui;
+    use crate::core::FeatureOutcome;
     use crate::core::effects::CoreEffect;
     use crate::core::reducer::{CoreState, UiAction};
     use crate::domain::model::Song;
@@ -119,7 +121,7 @@ mod tests {
             }],
         };
         let handled_stale = super::handle_netease_event(&stale_evt, &mut state, &mut effects).await;
-        assert!(!handled_stale);
+        assert!(matches!(handled_stale, FeatureOutcome::NotMine));
         assert!(state.app.search_results.is_empty());
         assert_eq!(state.app.search_status, "搜索中...");
 
@@ -134,7 +136,7 @@ mod tests {
         };
         let handled_fresh = super::handle_netease_event(&fresh_evt, &mut state, &mut effects).await;
 
-        assert!(handled_fresh);
+        assert!(matches!(handled_fresh, FeatureOutcome::Handled));
         assert_eq!(state.app.search_results.len(), 1);
         assert_eq!(state.app.search_results[0].id, 2);
         assert_eq!(state.app.search_status, "结果: 1 首");

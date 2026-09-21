@@ -1,4 +1,5 @@
 use super::{CoreState, UiAction};
+use crate::core::FeatureOutcome;
 use crate::core::effects::CoreEffects;
 use crate::features::lyrics as lyrics_handlers;
 use crate::messages::app::AppCommand;
@@ -35,7 +36,7 @@ pub async fn handle_netease_event(
     evt: &NeteaseEvent,
     state: &mut CoreState,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match evt {
         NeteaseEvent::Lyric {
             req_id,
@@ -52,7 +53,7 @@ pub async fn handle_netease_event(
             )
             .await
         }
-        _ => false,
+        _ => FeatureOutcome::NotMine,
     }
 }
 
@@ -60,6 +61,7 @@ pub async fn handle_netease_event(
 mod tests {
     use super::handle_ui;
     use crate::app::View;
+    use crate::core::FeatureOutcome;
     use crate::core::infra::RequestKey;
     use crate::core::reducer::{CoreState, UiAction};
     use crate::domain::model::LyricLine;
@@ -105,7 +107,7 @@ mod tests {
             }],
         };
         let handled_stale = super::handle_netease_event(&stale, &mut state, &mut effects).await;
-        assert!(!handled_stale);
+        assert!(matches!(handled_stale, FeatureOutcome::NotMine));
         assert!(state.app.lyrics.is_empty());
         assert_eq!(state.app.lyrics_status, "暂无歌词");
 
@@ -119,7 +121,7 @@ mod tests {
             }],
         };
         let handled_fresh = super::handle_netease_event(&fresh, &mut state, &mut effects).await;
-        assert!(handled_fresh);
+        assert!(matches!(handled_fresh, FeatureOutcome::Handled));
         assert_eq!(state.app.lyrics_song_id, Some(2));
         assert_eq!(state.app.lyrics_status, "歌词: 1 行");
     }

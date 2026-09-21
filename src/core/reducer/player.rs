@@ -1,5 +1,6 @@
 use super::{CoreState, UiAction};
 use crate::audio_worker::{AudioCommand, AudioEvent};
+use crate::core::FeatureOutcome;
 use crate::core::effects::CoreEffects;
 use crate::core::infra::RequestKey;
 use crate::features::player;
@@ -38,19 +39,19 @@ pub async fn handle_netease_event(
     evt: &NeteaseEvent,
     state: &mut CoreState,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match evt {
         NeteaseEvent::SongUrlUnavailable { req_id, id } => {
             // 检查是否为预缓存请求
             if state.next_song_cache.owns_req(*req_id) {
                 // 预缓存失败，静默忽略
                 tracing::debug!(req_id, song_id = id, "预缓存歌曲无可用链接");
-                return true;
+                return FeatureOutcome::Handled;
             }
 
             // 检查 req_id 是否过期
             if !state.request_tracker.accept(&RequestKey::SongUrl, *req_id) {
-                return false;
+                return FeatureOutcome::NotMine;
             }
 
             // 自动播放下一首
@@ -61,19 +62,19 @@ pub async fn handle_netease_event(
             state.song_request_titles.remove(id);
 
             skip_unavailable_to_next(state, effects).await;
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::Error { req_id, error } => {
             // 预缓存请求失败：清掉 pending 以允许后续重试
             if state.next_song_cache.on_error(*req_id) {
                 tracing::warn!(req_id, "预缓存失败: {}", error);
-                return true;
+                return FeatureOutcome::Handled;
             }
 
             // 只拦截当前有效的播放链接请求；其余错误（登录/搜索/预加载等）
-            // 返回 false，交由级联后续 handler 处理
+            // 返回 NotMine，交由级联后续 handler 处理
             if !state.request_tracker.accept(&RequestKey::SongUrl, *req_id) {
-                return false;
+                return FeatureOutcome::NotMine;
             }
 
             // 获取播放链接失败（如网络错误）：与无可用链接一致自动跳过，
@@ -85,18 +86,18 @@ pub async fn handle_netease_event(
             state.song_request_titles.clear();
 
             skip_unavailable_to_next(state, effects).await;
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::SongUrl { req_id, song_url } => {
             if state.next_song_cache.owns_req(*req_id) {
                 state
                     .next_song_cache
                     .on_song_url(*req_id, song_url, effects, &state.app);
-                return true;
+                return FeatureOutcome::Handled;
             }
 
             if !state.request_tracker.accept(&RequestKey::SongUrl, *req_id) {
-                return false;
+                return FeatureOutcome::NotMine;
             }
 
             if let Some(title) = state.song_request_titles.remove(&song_url.id) {
@@ -122,9 +123,9 @@ pub async fn handle_netease_event(
                 );
             }
 
-            true
+            FeatureOutcome::Handled
         }
-        _ => false,
+        _ => FeatureOutcome::NotMine,
     }
 }
 
@@ -195,6 +196,7 @@ pub async fn handle_audio_event(evt: AudioEvent, state: &mut CoreState, effects:
 mod tests {
     use super::handle_netease_event;
     use crate::audio_worker::AudioCommand;
+    use crate::core::FeatureOutcome;
     use crate::core::effects::CoreEffect;
     use crate::core::infra::RequestKey;
     use crate::core::reducer::CoreState;
@@ -226,7 +228,7 @@ mod tests {
         )
         .await;
 
-        assert!(handled);
+        assert!(matches!(handled, FeatureOutcome::Handled));
         assert_eq!(
             state.app.play_status,
             "已获取链接，准备缓存: artist - title"
@@ -262,7 +264,7 @@ mod tests {
             },
         };
         let handled_stale = handle_netease_event(&stale, &mut state, &mut effects).await;
-        assert!(!handled_stale);
+        assert!(matches!(handled_stale, FeatureOutcome::NotMine));
         assert_eq!(state.app.play_song_id, None);
         assert_eq!(
             state.song_request_titles.get(&1).map(String::as_str),
@@ -277,7 +279,7 @@ mod tests {
             },
         };
         let handled_fresh = handle_netease_event(&fresh, &mut state, &mut effects).await;
-        assert!(handled_fresh);
+        assert!(matches!(handled_fresh, FeatureOutcome::Handled));
         assert_eq!(state.app.play_song_id, Some(1));
         assert_eq!(state.app.play_status, "已获取链接，准备缓存: new");
         assert!(!state.song_request_titles.contains_key(&1));
@@ -321,7 +323,7 @@ mod tests {
         let req1 = 100;
         state.request_tracker.issue(RequestKey::SongUrl, || req1);
         state.song_request_titles.insert(1, "song-1".to_owned());
-        assert!(
+        assert!(matches!(
             handle_netease_event(
                 &NeteaseEvent::SongUrlUnavailable {
                     req_id: req1,
@@ -330,14 +332,15 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::Handled
+        ));
         // 跳过后 request_play_at_index 会把状态覆写为拉取下一首的提示
         assert_eq!(state.app.play_status, "获取播放链接中: song-2 - artist");
         let req2 = extract_song_url_req(&effects, 2).expect("应请求第 2 首");
 
         // 第 2 首不可播 → 跳到第 3 首
-        assert!(
+        assert!(matches!(
             handle_netease_event(
                 &NeteaseEvent::SongUrlUnavailable {
                     req_id: req2,
@@ -346,13 +349,14 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::Handled
+        ));
         let req3 = extract_song_url_req(&effects, 3).expect("应请求第 3 首");
 
         // 第 3 首也不可播 → 连续 3 次 = 队列长度 → 停止而非无限循环
         let before = effects.actions.len();
-        assert!(
+        assert!(matches!(
             handle_netease_event(
                 &NeteaseEvent::SongUrlUnavailable {
                     req_id: req3,
@@ -361,8 +365,9 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::Handled
+        ));
         assert_eq!(state.app.play_status, "列表歌曲均不可播放");
         assert!(state.app.play_queue.current_index().is_none());
         assert_eq!(state.app.consecutive_unavailable, 0);
@@ -405,7 +410,7 @@ mod tests {
         let req1 = 200;
         state.request_tracker.issue(RequestKey::SongUrl, || req1);
         state.song_request_titles.insert(1, "song-1".to_owned());
-        assert!(
+        assert!(matches!(
             handle_netease_event(
                 &NeteaseEvent::SongUrlUnavailable {
                     req_id: req1,
@@ -414,8 +419,9 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::Handled
+        ));
 
         // 不应原地重复请求第 1 首，而是顺序跳过到第 2 首
         assert!(extract_song_url_req(&effects, 2).is_some());
@@ -447,7 +453,7 @@ mod tests {
         )
         .await;
 
-        assert!(handled);
+        assert!(matches!(handled, FeatureOutcome::Handled));
         // 失败歌曲的请求标题被清理，不再泄漏
         assert!(!state.song_request_titles.contains_key(&1));
         // 发出下一首的 SongUrl 请求，而不是停在「获取播放链接中」
@@ -470,7 +476,7 @@ mod tests {
         let req1 = 201;
         state.request_tracker.issue(RequestKey::SongUrl, || req1);
         state.song_request_titles.insert(1, "song-1".to_owned());
-        assert!(
+        assert!(matches!(
             handle_netease_event(
                 &NeteaseEvent::Error {
                     req_id: req1,
@@ -479,13 +485,14 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::Handled
+        ));
         // 跳过时 request_play_at_index 会插入第 2 首的标题并发起请求
         let req2 = extract_song_url_req(&effects, 2).expect("应请求第 2 首");
 
         let before = effects.actions.len();
-        assert!(
+        assert!(matches!(
             handle_netease_event(
                 &NeteaseEvent::Error {
                     req_id: req2,
@@ -494,8 +501,9 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::Handled
+        ));
         assert_eq!(state.app.play_status, "列表歌曲均不可播放");
         assert!(state.app.play_queue.current_index().is_none());
         assert_eq!(state.app.consecutive_unavailable, 0);
@@ -532,9 +540,9 @@ mod tests {
         state.song_request_titles.insert(1, "song-1".to_owned());
         state.app.play_status = "获取播放链接中: song-1 - artist".to_owned();
 
-        // 过期的 SongUrl 错误 → 返回 false 交给级联后续 handler
-        assert!(
-            !handle_netease_event(
+        // 过期的 SongUrl 错误 → 返回 NotMine 交给级联后续 handler
+        assert!(matches!(
+            handle_netease_event(
                 &NeteaseEvent::Error {
                     req_id: 1,
                     error: crate::error::MessageError::other("过期"),
@@ -542,11 +550,12 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
-        // 非 SongUrl 请求的错误 → 返回 false
-        assert!(
-            !handle_netease_event(
+            .await,
+            FeatureOutcome::NotMine
+        ));
+        // 非 SongUrl 请求的错误 → 返回 NotMine
+        assert!(matches!(
+            handle_netease_event(
                 &NeteaseEvent::Error {
                     req_id: 999,
                     error: crate::error::MessageError::other("搜索失败"),
@@ -554,8 +563,9 @@ mod tests {
                 &mut state,
                 &mut effects
             )
-            .await
-        );
+            .await,
+            FeatureOutcome::NotMine
+        ));
         // 状态未被改动
         assert_eq!(state.app.play_status, "获取播放链接中: song-1 - artist");
         assert!(state.song_request_titles.contains_key(&1));
@@ -598,7 +608,7 @@ mod tests {
         .await;
 
         // 预缓存失败被静默处理：不跳歌、不停播
-        assert!(handled);
+        assert!(matches!(handled, FeatureOutcome::Handled));
         assert_eq!(state.app.play_queue.current_index(), Some(0));
         assert!(!effects.actions.iter().any(|effect| {
             matches!(

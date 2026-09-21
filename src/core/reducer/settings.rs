@@ -1,6 +1,7 @@
 use super::{CoreState, UiAction};
 use crate::app::{UiFocus, View, tab_configs};
 use crate::audio_worker::AudioCommand;
+use crate::core::FeatureOutcome;
 use crate::core::effects::CoreEffects;
 use crate::core::utils;
 use crate::features::logout;
@@ -102,11 +103,11 @@ pub async fn handle_ui(
         AppCommand::SettingsActivate => {
             match settings_handlers::handle_settings_activate_command(&mut state.app, effects).await
             {
-                Some(true) => return UiAction::Handled,
-                // Some(false) 仅表示设置页选中「退出登录」，委托本层执行登出
-                Some(false) => {}
-                // None：非 Settings 视图，未处理，交由级联后续 handler
-                None => return UiAction::NotHandled,
+                FeatureOutcome::Handled => return UiAction::Handled,
+                // Logout：设置页选中「退出登录」，命令已消费，登出链委托本层执行
+                FeatureOutcome::Logout => {}
+                // NotMine：非 Settings 视图，未处理，交由级联后续 handler
+                FeatureOutcome::NotMine => return UiAction::NotHandled,
             }
 
             // 双保险：退出登录只应在 Settings 视图下触发
@@ -149,12 +150,12 @@ pub async fn handle_netease_event(
     evt: &NeteaseEvent,
     state: &mut CoreState,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match evt {
         NeteaseEvent::Error { req_id, error } => {
             if state.next_song_cache.on_error(*req_id) {
                 tracing::warn!(req_id, "预缓存失败: {}", error);
-                return true;
+                return FeatureOutcome::Handled;
             }
 
             if state
@@ -163,7 +164,7 @@ pub async fn handle_netease_event(
             {
                 playlists::refresh_playlist_list_status(&mut state.app);
                 effects.emit_state(&state.app);
-                return true;
+                return FeatureOutcome::Handled;
             }
 
             match state.app.view {
@@ -174,17 +175,17 @@ pub async fn handle_netease_event(
                 View::Settings => state.app.settings_status = format!("错误: {error}"),
             }
             effects.emit_state(&state.app);
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::LoggedOut { req_id } => {
             tracing::debug!(req_id, "NeteaseActor: LoggedOut");
-            true
+            FeatureOutcome::Handled
         }
         NeteaseEvent::AnonymousReady { req_id } => {
             tracing::debug!(req_id, "NeteaseActor: AnonymousReady");
-            true
+            FeatureOutcome::Handled
         }
-        _ => false,
+        _ => FeatureOutcome::NotMine,
     }
 }
 

@@ -1,4 +1,5 @@
 use super::{CoreState, UiAction};
+use crate::core::FeatureOutcome;
 use crate::core::effects::CoreEffects;
 use crate::features::login as login_handlers;
 use crate::messages::app::AppCommand;
@@ -34,7 +35,7 @@ pub async fn handle_netease_event(
     evt: &NeteaseEvent,
     state: &mut CoreState,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     login_handlers::handle_login_event(
         evt,
         &mut state.app,

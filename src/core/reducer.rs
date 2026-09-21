@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::audio_worker::{AudioBackend, AudioCommand, AudioEvent, AudioSettings};
+use crate::core::FeatureOutcome;
 use crate::messages::app::{AppCommand, AppEvent};
 use crate::netease::NeteaseClientConfig;
 use crate::netease::actor::NeteaseEvent;
@@ -122,20 +123,38 @@ async fn reduce(
                 return false;
             }
         }
+        // Netease 事件级联：只使用 FeatureOutcome::Handled/NotMine 两态匹配
+        // （Logout 仅出现在 SettingsActivate 的 UI 命令路径，事件级联不会产生）；
+        // Handled 终止级联，NotMine 继续尝试下一个 handler
         CoreMsg::Netease(evt) => {
-            if login::handle_netease_event(&evt, state, effects).await {
+            if matches!(
+                login::handle_netease_event(&evt, state, effects).await,
+                FeatureOutcome::Handled
+            ) {
                 return false;
             }
-            if playlists::handle_netease_event(&evt, state, effects).await {
+            if matches!(
+                playlists::handle_netease_event(&evt, state, effects).await,
+                FeatureOutcome::Handled
+            ) {
                 return false;
             }
-            if search::handle_netease_event(&evt, state, effects).await {
+            if matches!(
+                search::handle_netease_event(&evt, state, effects).await,
+                FeatureOutcome::Handled
+            ) {
                 return false;
             }
-            if player::handle_netease_event(&evt, state, effects).await {
+            if matches!(
+                player::handle_netease_event(&evt, state, effects).await,
+                FeatureOutcome::Handled
+            ) {
                 return false;
             }
-            if lyrics::handle_netease_event(&evt, state, effects).await {
+            if matches!(
+                lyrics::handle_netease_event(&evt, state, effects).await,
+                FeatureOutcome::Handled
+            ) {
                 return false;
             }
             settings::handle_netease_event(&evt, state, effects).await;

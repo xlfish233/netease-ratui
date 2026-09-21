@@ -1,3 +1,4 @@
+use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App,
     audio::AudioCommand,
@@ -13,7 +14,8 @@ use crate::netease::actor::{NeteaseCommand, NeteaseEvent};
 const PAGE_SIZE: usize = 10;
 
 /// 处理搜索相关的 AppCommand
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是搜索命令，交由级联后续 handler
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_search_command(
     cmd: AppCommand,
@@ -22,14 +24,14 @@ pub async fn handle_search_command(
     request_tracker: &mut RequestTracker<RequestKey>,
     song_request_titles: &mut std::collections::HashMap<i64, String>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match cmd {
         AppCommand::SearchSubmit => {
             let q = app.search_input.trim().to_owned();
             if q.is_empty() {
                 app.search_status = "请输入关键词".to_owned();
                 effects.emit_state(app);
-                return true;
+                return FeatureOutcome::Handled;
             }
             app.search_status = "搜索中...".to_owned();
             app.search_results.clear();
@@ -131,52 +133,56 @@ pub async fn handle_search_command(
                 );
             }
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    true
+    FeatureOutcome::Handled
 }
 
 /// 处理搜索相关的 NeteaseEvent::SearchSongs
 /// req_id: 请求ID，用于匹配pending请求
 /// songs: 搜索结果曲目列表
-/// 返回 true 表示事件已处理，false 表示未处理（req_id不匹配/过期）
+/// 返回 [`FeatureOutcome::NotMine`] 表示 req_id 不匹配/过期，交由级联后续 handler；
+/// 其余情形已消费，返回 [`FeatureOutcome::Handled`]
 pub async fn handle_search_songs_event(
     req_id: u64,
     songs: Vec<Song>,
     app: &mut App,
     request_tracker: &mut RequestTracker<RequestKey>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     if !request_tracker.accept(&RequestKey::SourceSearch, req_id) {
         // 过期请求，丢弃
         tracing::trace!(req_id, "搜索响应过期，丢弃（Netease）");
-        return false;
+        return FeatureOutcome::NotMine;
     }
     app.search_results = songs;
     app.search_selected = 0;
     app.search_status = format!("结果: {} 首", app.search_results.len());
     effects.emit_state(app);
-    true
+    FeatureOutcome::Handled
 }
 
+/// 处理搜索相关的 NeteaseEvent::Error（仅拦截 SourceSearch 请求的错误）
+/// 返回 [`FeatureOutcome::NotMine`] 表示事件不是搜索错误或 req_id 过期，
+/// 交由级联后续 handler；已消费返回 [`FeatureOutcome::Handled`]
 pub async fn handle_search_error_event(
     _req_id: u64,
     _evt: &NeteaseEvent,
     app: &mut App,
     request_tracker: &mut RequestTracker<RequestKey>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     let NeteaseEvent::Error {
         req_id: evt_req_id,
         error,
     } = _evt
     else {
-        return false;
+        return FeatureOutcome::NotMine;
     };
     if !request_tracker.accept(&RequestKey::SourceSearch, *evt_req_id) {
-        return false;
+        return FeatureOutcome::NotMine;
     }
     app.search_status = format!("搜索失败: {error}");
     effects.emit_state(app);
-    true
+    FeatureOutcome::Handled
 }

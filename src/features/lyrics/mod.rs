@@ -1,3 +1,4 @@
+use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App,
     effects::CoreEffects,
@@ -7,14 +8,15 @@ use crate::core::prelude::{
 use crate::settings;
 
 /// 处理歌词相关的 AppCommand
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是歌词命令，交由级联后续 handler
 pub async fn handle_lyrics_command(
     cmd: AppCommand,
     app: &mut App,
     settings: &mut settings::AppSettings,
     data_dir: &std::path::Path,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     match cmd {
         AppCommand::LyricsToggleFollow => {
             if matches!(app.view, crate::app::View::Lyrics) {
@@ -63,16 +65,17 @@ pub async fn handle_lyrics_command(
                 effects.emit_state(app);
             }
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    true
+    FeatureOutcome::Handled
 }
 
 /// 处理歌词相关的 NeteaseEvent::Lyric
 /// req_id: 请求ID，用于匹配pending请求
 /// song_id: 歌曲ID
 /// lyrics: 歌词列表
-/// 返回 true 表示事件已处理，false 表示 req_id 不匹配
+/// 返回 [`FeatureOutcome::NotMine`] 表示 req_id 不匹配/过期，交由级联后续 handler；
+/// 其余情形已消费，返回 [`FeatureOutcome::Handled`]
 pub async fn handle_lyric_event(
     req_id: u64,
     song_id: i64,
@@ -80,9 +83,9 @@ pub async fn handle_lyric_event(
     app: &mut App,
     request_tracker: &mut RequestTracker<RequestKey>,
     effects: &mut CoreEffects,
-) -> bool {
+) -> FeatureOutcome {
     if !request_tracker.accept(&RequestKey::Lyric, req_id) {
-        return false;
+        return FeatureOutcome::NotMine;
     }
     app.lyrics_song_id = Some(song_id);
     app.lyrics = lyrics;
@@ -93,7 +96,7 @@ pub async fn handle_lyric_event(
         format!("歌词: {} 行", app.lyrics.len())
     };
     effects.emit_state(app);
-    true
+    FeatureOutcome::Handled
 }
 
 /// 从 App 同步歌词 offset 到设置

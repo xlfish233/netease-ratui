@@ -1,3 +1,4 @@
+use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App, audio::AudioCommand, effects::CoreEffects, infra::NextSongCacheManager,
     messages::AppCommand,
@@ -47,7 +48,8 @@ impl SettingsGroup {
 }
 
 /// 处理设置相关的 AppCommand
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是设置命令，交由级联后续 handler
 pub async fn handle_settings_command(
     cmd: AppCommand,
     app: &mut App,
@@ -55,7 +57,7 @@ pub async fn handle_settings_command(
     data_dir: &std::path::Path,
     effects: &mut CoreEffects,
     next_song_cache: &mut NextSongCacheManager,
-) -> bool {
+) -> FeatureOutcome {
     match cmd {
         AppCommand::SettingsGroupPrev => {
             if app.settings_group_selected > 0 {
@@ -141,20 +143,22 @@ pub async fn handle_settings_command(
                 effects.emit_state(app);
             }
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    true
+
+    FeatureOutcome::Handled
 }
 
 /// 处理设置激活命令（SettingsActivate）
-/// 返回 Some(true) 表示已处理；Some(false) 表示选中「退出登录」，委托调用方执行登出；
-/// None 表示当前不在 Settings 视图，命令未处理，交由级联后续 handler
+/// 返回 [`FeatureOutcome::Handled`] 表示已处理；
+/// [`FeatureOutcome::Logout`] 表示选中「退出登录」，委托调用方执行登出链；
+/// [`FeatureOutcome::NotMine`] 表示当前不在 Settings 视图，命令未处理，交由级联后续 handler
 pub async fn handle_settings_activate_command(
     app: &mut App,
     effects: &mut CoreEffects,
-) -> Option<bool> {
+) -> FeatureOutcome {
     if !matches!(app.view, crate::app::View::Settings) {
-        return None;
+        return FeatureOutcome::NotMine;
     }
 
     if is_clear_cache_selected(app) {
@@ -165,22 +169,24 @@ pub async fn handle_settings_activate_command(
             "AudioWorker 通道已关闭：ClearCache 发送失败",
         );
         effects.emit_state(app);
-        Some(true)
+        FeatureOutcome::Handled
     } else if is_logout_selected(app) {
         if !app.logged_in {
             app.settings_status = "未登录，无需退出".to_owned();
             effects.emit_state(app);
-            Some(true)
+            FeatureOutcome::Handled
         } else {
-            Some(false) // 由调用者处理登出逻辑
+            // 已确认登出意图，但登出链（停播/清状态/重置 App）收口在 reducer 层
+            FeatureOutcome::Logout
         }
     } else {
-        Some(true)
+        FeatureOutcome::Handled
     }
 }
 
 /// 处理播放器音量和模式控制命令（涉及设置持久化）
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是本 handler 的命令，交由级联后续 handler
 pub async fn handle_player_settings_command(
     cmd: AppCommand,
     app: &mut App,
@@ -188,7 +194,7 @@ pub async fn handle_player_settings_command(
     data_dir: &std::path::Path,
     effects: &mut CoreEffects,
     next_song_cache: &mut NextSongCacheManager,
-) -> bool {
+) -> FeatureOutcome {
     match cmd {
         AppCommand::PlayerVolumeDown => {
             app.volume = (app.volume - 0.1).clamp(0.0, 2.0);
@@ -228,9 +234,9 @@ pub async fn handle_player_settings_command(
             }
             effects.emit_state(app);
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    true
+    FeatureOutcome::Handled
 }
 
 /// 从设置同步到 App

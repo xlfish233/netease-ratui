@@ -1,3 +1,4 @@
+use crate::core::FeatureOutcome;
 use crate::core::prelude::{
     app::App,
     audio::AudioCommand,
@@ -16,12 +17,13 @@ pub struct PlayerControlCtx<'a> {
 }
 
 /// 处理播放器控制相关的 AppCommand（不涉及设置持久化）
-/// 返回 true 表示命令已处理，false 表示未处理
+/// 返回 [`FeatureOutcome::Handled`] 表示命令已处理；[`FeatureOutcome::NotMine`]
+/// 表示不是播放控制命令，交由级联后续 handler
 pub async fn handle_player_control_command(
     cmd: AppCommand,
     app: &mut App,
     ctx: &mut PlayerControlCtx<'_>,
-) -> bool {
+) -> FeatureOutcome {
     tracing::debug!(
         command = ?cmd,
         paused = app.paused,
@@ -88,7 +90,7 @@ pub async fn handle_player_control_command(
             seek_absolute(app, ctx.effects, ms);
             ctx.effects.emit_state(app);
         }
-        _ => return false,
+        _ => return FeatureOutcome::NotMine,
     }
-    true
+    FeatureOutcome::Handled
 }
