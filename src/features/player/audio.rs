@@ -222,6 +222,7 @@ pub async fn handle_audio_event(
             app.play_id = Some(play_id);
             app.play_song_id = Some(song_id);
             app.play_error_count = 0;
+            app.consecutive_unavailable = 0;
             effects.send_audio_warn(
                 AudioCommand::SetVolume(app.volume),
                 "AudioWorker 通道已关闭：SetVolume 发送失败",

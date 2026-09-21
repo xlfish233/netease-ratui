@@ -115,6 +115,7 @@ pub async fn handle_playlists_command(
 
                         // 克隆一份给 play_queue（不转移 playlist_tracks 的所有权）
                         let _old = app.play_queue.set_songs(preload.songs.clone(), Some(0));
+                        app.consecutive_unavailable = 0;
 
                         next_song_cache.reset(); // 失效预缓存
                         app.playlists_status =
@@ -218,6 +219,7 @@ pub async fn handle_playlists_command(
                     app.playlist_tracks.clone(),
                     Some(app.playlist_tracks_selected),
                 );
+                app.consecutive_unavailable = 0;
 
                 next_song_cache.reset(); // 失效预缓存
                 effects.emit_state(app);
@@ -408,6 +410,7 @@ pub async fn handle_songs_event(
 
         // 克隆一份给 play_queue（保留 playlist_tracks 给 UI 显示）
         let _old = app.play_queue.set_songs(songs, Some(0));
+        app.consecutive_unavailable = 0;
 
         app.playlists_status = format!("歌曲: {} 首（p 播放）", app.playlist_tracks.len());
         effects.emit_state(app);

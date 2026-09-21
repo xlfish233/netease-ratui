@@ -93,6 +93,19 @@ impl PlayQueue {
         self.cursor = None;
     }
 
+    /// 按列表顺序推进游标到下一首（绕过播放模式的取下一首规则）。
+    ///
+    /// 供自动跳过不可播歌曲使用：单曲循环下 `next_index` 会原地重复同一首，
+    /// 用此方法先顺序跳过一次，避免对同一首不可播歌曲反复发请求。
+    pub fn advance_cursor_wrapping(&mut self) {
+        let Some(pos) = self.cursor else { return };
+        let len = self.order.len();
+        if len == 0 {
+            return;
+        }
+        self.cursor = Some((pos + 1) % len);
+    }
+
     pub fn restore(&mut self, songs: Vec<Song>, order: Vec<usize>, cursor: Option<usize>) -> bool {
         self.songs = songs;
         let len = self.songs.len();

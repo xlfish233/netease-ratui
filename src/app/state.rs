@@ -247,6 +247,8 @@ pub struct App {
     pub volume: f32,
     pub play_song_id: Option<i64>,
     pub play_error_count: u32,
+    /// 连续「无可用播放链接」计数（NowPlaying 成功或更换队列时清零），防止列表全不可播时无限自动跳歌
+    pub consecutive_unavailable: u32,
     pub play_br: i64,
     pub crossfade_ms: u64,
 
@@ -313,6 +315,7 @@ impl Default for App {
             volume: 1.0,
             play_song_id: None,
             play_error_count: 0,
+            consecutive_unavailable: 0,
             play_br: 999_000,
             crossfade_ms: 300,
             account_uid: None,
