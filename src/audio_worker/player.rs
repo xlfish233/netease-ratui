@@ -125,17 +125,32 @@ impl PlayerState {
     }
 }
 
-pub(super) fn seek_to_ms(state: &mut PlayerState, position_ms: u64) -> Result<(), String> {
+/// `seek_to_ms` 的执行结果，供调用方（engine）区分两种 Ok 情形：
+///
+/// - `Applied`：seek 真正生效——按目标位置重建了 sink，播放状态已更新；
+/// - `Ignored`：seek 是 no-op（无活动路径 / 流式源尚未 seekable），
+///   播放状态保持不变。
+///
+/// 该区分对 engine 的 Ended 上报守卫至关重要：Ended 已上报后守卫若被 no-op
+/// seek 误清，空 sink 会在下一个 tick_end 再次上报旧 play_id 的 Ended，
+/// 导致 reducer 双跳过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeekOutcome {
+    Applied,
+    Ignored,
+}
+
+pub(super) fn seek_to_ms(state: &mut PlayerState, position_ms: u64) -> Result<SeekOutcome, String> {
     let Some(path) = state.path() else {
         tracing::warn!(position_ms, "seek ignored: no active path");
-        return Ok(());
+        return Ok(SeekOutcome::Ignored);
     };
     if !state.seekable() {
         tracing::info!(
             position_ms,
             "seek ignored: current source is not seekable yet"
         );
-        return Ok(());
+        return Ok(SeekOutcome::Ignored);
     }
 
     let seek = Duration::from_millis(position_ms);
@@ -159,7 +174,7 @@ pub(super) fn seek_to_ms(state: &mut PlayerState, position_ms: u64) -> Result<()
         sink_empty = sink.empty(),
         "seek applied"
     );
-    Ok(())
+    Ok(SeekOutcome::Applied)
 }
 
 fn build_sink_from_path(

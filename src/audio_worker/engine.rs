@@ -11,7 +11,7 @@ use super::fade::Crossfade;
 use super::messages::{
     AudioBufferState, AudioCommand, AudioEvent, AudioLoadStage, AudioStreamHint,
 };
-use super::player::{PlayerState, seek_to_ms};
+use super::player::{PlayerState, SeekOutcome, seek_to_ms};
 use super::streaming::StreamingSession;
 use super::transfer::{
     CacheKey, Priority, TransferCommand, TransferConfig, TransferEvent, TransferReceiver,
@@ -55,6 +55,17 @@ fn take_pending_play_for_token(
         pending_play.take()
     } else {
         None
+    }
+}
+
+/// seek 之后 Ended 上报守卫的新值：
+/// 仅当 seek 真正重建了 sink（`SeekOutcome::Applied`）时清除守卫；
+/// no-op seek（`SeekOutcome::Ignored`）必须原样保留，否则空 sink 会在下一个
+/// tick_end 再次上报旧 play_id 的 Ended，导致 reducer 双跳过。
+fn ended_guard_after_seek(current: Option<u64>, outcome: SeekOutcome) -> Option<u64> {
+    match outcome {
+        SeekOutcome::Applied => None,
+        SeekOutcome::Ignored => current,
     }
 }
 
@@ -550,14 +561,21 @@ impl AudioEngine {
                     has_sink = self.state.current_sink().is_some(),
                     "🎵 [AudioEngine] SeekToMs"
                 );
-                if let Err(e) = seek_to_ms(&mut self.state, ms) {
-                    tracing::warn!(ms, err = %e, "Seek 失败");
-                    let _ = self
-                        .tx_evt
-                        .send(AudioEvent::Error(MessageError::other(e)))
-                        .await;
-                } else {
-                    self.ended_reported_play_id = None;
+                match seek_to_ms(&mut self.state, ms) {
+                    Ok(outcome) => {
+                        // 仅在 seek 真正重建了 sink 时才清除 Ended 守卫；
+                        // no-op seek（无路径/流式未 seekable）保持守卫，
+                        // 避免空 sink 再次上报旧 play_id 的 Ended。
+                        self.ended_reported_play_id =
+                            ended_guard_after_seek(self.ended_reported_play_id, outcome);
+                    }
+                    Err(e) => {
+                        tracing::warn!(ms, err = %e, "Seek 失败");
+                        let _ = self
+                            .tx_evt
+                            .send(AudioEvent::Error(MessageError::other(e)))
+                            .await;
+                    }
                 }
             }
             AudioCommand::SetVolume(v) => {
@@ -717,7 +735,8 @@ impl AudioEngine {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::{PendingPlay, take_pending_play_for_token};
+    use super::{PendingPlay, ended_guard_after_seek, take_pending_play_for_token};
+    use crate::audio_worker::player::SeekOutcome;
     use crate::audio_worker::transfer::CacheKey;
 
     #[test]
@@ -741,6 +760,26 @@ mod tests {
         let pending = pending_play.as_ref().expect("pending play should remain");
         assert_eq!(pending.token, 2);
         assert_eq!(pending.key.song_id, 200);
+    }
+
+    #[test]
+    fn ignored_seek_keeps_ended_guard_for_reported_play_id() {
+        // 歌 A 已 Ended 上报（守卫 = Some(A)）后，reducer 切到歌 B 下载中，
+        // 此时一次 no-op seek（无路径/流式未 seekable）不得清除守卫：
+        // 否则空 sink 会在下一个 tick_end 再次上报 A 的 Ended，导致 reducer 双跳过 B。
+        assert_eq!(
+            ended_guard_after_seek(Some(42), SeekOutcome::Ignored),
+            Some(42)
+        );
+        // 尚未上报过 Ended 时，no-op seek 同样不得凭空产生守卫。
+        assert_eq!(ended_guard_after_seek(None, SeekOutcome::Ignored), None);
+    }
+
+    #[test]
+    fn applied_seek_clears_ended_guard() {
+        // 真正重建了 sink 的 seek：新 sink 需要重新参与 Ended 检测，守卫必须清除。
+        assert_eq!(ended_guard_after_seek(Some(42), SeekOutcome::Applied), None);
+        assert_eq!(ended_guard_after_seek(None, SeekOutcome::Applied), None);
     }
 }
 
