@@ -13,6 +13,7 @@ use cookie::{cookie_obj_to_string, create_header_cookie, process_cookie_object, 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, SET_COOKIE, USER_AGENT};
 use serde_json::{Value, json};
 use std::fs;
+use std::time::Duration;
 use types::{UA_API_IPHONE, UA_LINUX, UA_WEAPI_PC};
 
 #[derive(Debug)]
@@ -26,8 +27,11 @@ impl NeteaseClient {
     pub fn new(cfg: NeteaseClientConfig) -> Result<Self, NeteaseError> {
         fs::create_dir_all(&cfg.data_dir).map_err(NeteaseError::Io)?;
 
+        // 仅 API 调用走此 client；音频下载在 src/audio_worker/transfer.rs 自带超时
         let http = reqwest::Client::builder()
             .user_agent("netease-ratui")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
             .build()
             .map_err(NeteaseError::Reqwest)?;
 
@@ -412,5 +416,40 @@ impl NeteaseClient {
         self.save_state()?;
 
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    fn test_cfg(data_dir: &Path) -> NeteaseClientConfig {
+        NeteaseClientConfig {
+            domain: "https://music.163.com".to_owned(),
+            api_domain: "https://interface.music.163.com".to_owned(),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn new_survives_corrupted_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(config::state_path(dir.path()), "损坏的 state").unwrap();
+
+        let client = NeteaseClient::new(test_cfg(dir.path()));
+        let client = client.expect("损坏的 state 文件不应导致 NeteaseClient::new 失败");
+        assert!(client.state.cookies.is_empty());
+        assert!(client.state.device_id.is_some(), "应重新生成 device_id");
+    }
+
+    #[test]
+    fn new_regenerates_device_id_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let client = NeteaseClient::new(test_cfg(dir.path())).unwrap();
+        assert!(client.state.device_id.is_some());
+
+        let reloaded = config::load_state(dir.path()).unwrap();
+        assert_eq!(reloaded.device_id, client.state.device_id);
     }
 }

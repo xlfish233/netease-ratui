@@ -86,8 +86,13 @@ pub fn to_playlist_track_ids(resp: PlaylistDetailResp) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-pub fn to_song_url(resp: SongUrlResp) -> Result<SongUrl, ModelError> {
-    let it = resp.data.into_iter().next().ok_or(ModelError::Empty)?;
+/// 按请求歌曲 id 从响应中挑选对应条目，避免接口乱序/夹带时取错歌曲。
+pub fn to_song_url(resp: SongUrlResp, id: i64) -> Result<SongUrl, ModelError> {
+    let it = resp
+        .data
+        .into_iter()
+        .find(|it| it.id == id)
+        .ok_or(ModelError::Empty)?;
     let url = it.url.ok_or(ModelError::MissingField("data[0].url"))?;
     Ok(SongUrl { id: it.id, url })
 }
@@ -350,7 +355,7 @@ mod tests {
                 url: Some("https://example.com/song.mp3".to_owned()),
             }],
         };
-        let song_url = to_song_url(resp).unwrap();
+        let song_url = to_song_url(resp, 12345).unwrap();
         assert_eq!(song_url.id, 12345);
         assert_eq!(song_url.url, "https://example.com/song.mp3");
     }
@@ -358,7 +363,7 @@ mod tests {
     #[test]
     fn test_to_song_url_empty() {
         let resp = SongUrlResp { data: vec![] };
-        assert!(matches!(to_song_url(resp), Err(ModelError::Empty)));
+        assert!(matches!(to_song_url(resp, 12345), Err(ModelError::Empty)));
     }
 
     #[test]
@@ -370,9 +375,41 @@ mod tests {
             }],
         };
         assert!(matches!(
-            to_song_url(resp),
+            to_song_url(resp, 12345),
             Err(ModelError::MissingField("data[0].url"))
         ));
+    }
+
+    #[test]
+    fn test_to_song_url_picks_matching_id_not_first() {
+        // 首元素 id 不匹配、次元素匹配时应返回次元素，而非盲目取 data[0]
+        let resp = SongUrlResp {
+            data: vec![
+                crate::netease::models::dto::SongUrlItem {
+                    id: 111,
+                    url: Some("https://example.com/other.mp3".to_owned()),
+                },
+                crate::netease::models::dto::SongUrlItem {
+                    id: 12345,
+                    url: Some("https://example.com/song.mp3".to_owned()),
+                },
+            ],
+        };
+        let song_url = to_song_url(resp, 12345).unwrap();
+        assert_eq!(song_url.id, 12345);
+        assert_eq!(song_url.url, "https://example.com/song.mp3");
+    }
+
+    #[test]
+    fn test_to_song_url_no_matching_id() {
+        // data 非空但无请求 id 的条目 → 视为不可播
+        let resp = SongUrlResp {
+            data: vec![crate::netease::models::dto::SongUrlItem {
+                id: 111,
+                url: Some("https://example.com/other.mp3".to_owned()),
+            }],
+        };
+        assert!(matches!(to_song_url(resp, 12345), Err(ModelError::Empty)));
     }
 
     #[test]

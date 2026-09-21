@@ -369,14 +369,18 @@ pub fn spawn_netease_actor(
                 NeteaseCommand::SongUrl { req_id, id, br } => {
                     match client.song_url(&[id], br).await {
                         Ok(v) => {
-                            match parse::<dto::SongUrlResp>(v).and_then(convert::to_song_url) {
+                            match parse::<dto::SongUrlResp>(v)
+                                .and_then(|resp| convert::to_song_url(resp, id))
+                            {
                                 Ok(song_url) => {
                                     let _ = tx_evt
                                         .send(NeteaseEvent::SongUrl { req_id, song_url })
                                         .await;
                                 }
-                                Err(ModelError::MissingField("data[0].url")) => {
-                                    // 歌曲无可用 URL（版权限制等），发送特殊事件
+                                Err(
+                                    ModelError::Empty | ModelError::MissingField("data[0].url"),
+                                ) => {
+                                    // 歌曲无可用 URL（版权限制、响应为空或无本曲记录），发送特殊事件
                                     tracing::warn!(
                                         req_id,
                                         song_id = id,
