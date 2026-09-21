@@ -16,6 +16,7 @@ use app::{App, AppSnapshot};
 use audio_worker::AudioBackend;
 use clap::Parser;
 use error::AppError;
+use messages::app::AppCommand;
 use netease::{NeteaseClient, NeteaseClientConfig};
 use std::env;
 use ui::{Cli, Command, run_tui};
@@ -84,7 +85,24 @@ async fn main() -> Result<(), AppError> {
     match cli.command.unwrap_or(Command::Tui) {
         Command::Tui => {
             let (tx, rx, app_actor) = core::spawn_app_actor(cfg, audio_backend);
-            run_tui(AppSnapshot::from_app(&App::default()), tx, rx).await?;
+            // 保留一份命令通道副本：TUI 异常退出时用于通知 actor 执行最终保存
+            let quit_tx = tx.clone();
+            if let Err(e) = run_tui(AppSnapshot::from_app(&App::default()), tx, rx).await {
+                tracing::warn!(err = %e, "TUI 异常退出，尝试保存播放状态后返回错误");
+                // best-effort 通知 actor 退出（Quit 会触发最终 save）；发送失败只 warn
+                if quit_tx.try_send(AppCommand::Quit).is_err() {
+                    tracing::warn!("App actor 命令通道已关闭，无法发送 Quit");
+                }
+                // 带超时等待 actor 完成最终保存（超时只 warn，不 panic）
+                match tokio::time::timeout(std::time::Duration::from_secs(5), app_actor).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(join_err)) => {
+                        tracing::warn!(err = %join_err, "App actor 退出失败")
+                    }
+                    Err(_) => tracing::warn!("等待 App actor 退出超时（5s），放弃等待"),
+                }
+                return Err(e.into());
+            }
             app_actor
                 .await
                 .map_err(|e| AppError::Other(format!("App actor 退出失败: {e}")))?;

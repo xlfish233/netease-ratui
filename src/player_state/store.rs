@@ -304,11 +304,24 @@ pub fn apply_snapshot_to_app(
     // 恢复时总是“暂停”以避免自动播放；如果有 started_at，则冻结 paused_at 以避免进度继续走。
     app.play_paused_at = app.play_started_at.map(|_| restore_now);
 
-    // 恢复播放器状态
+    // 恢复播放器状态（手改/旧版状态文件中的值可能越界，按设置路径同界 clamp，
+    // 避免越界值直接下发音频线程和 API）
     app.play_song_id = snapshot.player.play_song_id;
-    app.volume = snapshot.player.volume;
-    app.play_br = snapshot.player.play_br;
-    app.crossfade_ms = snapshot.player.crossfade_ms;
+    app.volume = snapshot.player.volume.clamp(0.0, 2.0);
+    // 音质 UI 档位为 128k/192k/320k/999k，越界值 clamp 到边界档
+    app.play_br = snapshot.player.play_br.clamp(128_000, 999_000);
+    app.crossfade_ms = snapshot.player.crossfade_ms.clamp(0, 10_000);
+    if app.volume != snapshot.player.volume
+        || app.play_br != snapshot.player.play_br
+        || app.crossfade_ms != snapshot.player.crossfade_ms
+    {
+        tracing::warn!(
+            volume = app.volume,
+            play_br = app.play_br,
+            crossfade_ms = app.crossfade_ms,
+            "🎵 [StateRestore] 播放器参数越界，已 clamp 到合法范围"
+        );
+    }
     app.play_mode = play_mode_from_string(&snapshot.player.play_queue.mode);
 
     // 恢复播放队列
@@ -1137,5 +1150,86 @@ mod tests {
             PreloadStatus::Completed => {}
             _ => panic!("期望 Completed 状态"),
         }
+    }
+
+    fn snapshot_with_player_params(
+        volume: f32,
+        play_br: i64,
+        crossfade_ms: u64,
+    ) -> AppStateSnapshot {
+        AppStateSnapshot {
+            version: 3,
+            player: PlayerState {
+                version: 3,
+                play_song_id: None,
+                progress: PlaybackProgress {
+                    started_at_epoch_ms: None,
+                    total_ms: None,
+                    paused: true,
+                    paused_at_epoch_ms: None,
+                    paused_accum_ms: 0,
+                },
+                play_queue: PlayQueueState {
+                    songs: vec![],
+                    order: vec![],
+                    cursor: None,
+                    mode: "ListLoop".to_string(),
+                },
+                volume,
+                play_br,
+                crossfade_ms,
+            },
+            playlists: vec![],
+            playlists_selected: 0,
+            playlist_preloads: std::collections::HashMap::new(),
+            saved_at_epoch_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    #[test]
+    fn test_apply_snapshot_clamps_above_range_player_params() {
+        // 手改/旧版状态文件可能写入越界值，恢复时必须 clamp 到合法上界
+        let snapshot = snapshot_with_player_params(5.0, 9_999_999, 1_000_000);
+        let mut app = App::default();
+        apply_snapshot_to_app(&snapshot, &mut app).expect("apply_snapshot_to_app 应该成功");
+
+        assert_eq!(app.volume, 2.0, "volume 越界应 clamp 到 2.0");
+        assert_eq!(app.play_br, 999_000, "play_br 越界应 clamp 到 999000");
+        assert_eq!(
+            app.crossfade_ms, 10_000,
+            "crossfade_ms 越界应 clamp 到 10000"
+        );
+    }
+
+    #[test]
+    fn test_apply_snapshot_clamps_below_range_player_params() {
+        let snapshot = snapshot_with_player_params(-3.0, 0, 0);
+        let mut app = App::default();
+        apply_snapshot_to_app(&snapshot, &mut app).expect("apply_snapshot_to_app 应该成功");
+
+        assert_eq!(app.volume, 0.0, "volume 为负应 clamp 到 0.0");
+        assert_eq!(app.play_br, 128_000, "play_br 过小应 clamp 到 128000");
+        assert_eq!(app.crossfade_ms, 0, "crossfade_ms 下界为 0，0 不变");
+    }
+
+    #[test]
+    fn test_apply_snapshot_keeps_in_range_player_params() {
+        // 界内正常值（含边界与非档位值）不应被修改或吸附到档位
+        let snapshot = snapshot_with_player_params(1.0, 320_000, 300);
+        let mut app = App::default();
+        apply_snapshot_to_app(&snapshot, &mut app).expect("apply_snapshot_to_app 应该成功");
+
+        assert_eq!(app.volume, 1.0);
+        assert_eq!(app.play_br, 320_000);
+        assert_eq!(app.crossfade_ms, 300);
+
+        // 界内但非 UI 档位的音质值只 clamp、不吸附档位
+        let snapshot = snapshot_with_player_params(2.0, 200_000, 10_000);
+        let mut app = App::default();
+        apply_snapshot_to_app(&snapshot, &mut app).expect("apply_snapshot_to_app 应该成功");
+
+        assert_eq!(app.volume, 2.0, "边界值 2.0 不变");
+        assert_eq!(app.play_br, 200_000, "界内非档位值不应被吸附");
+        assert_eq!(app.crossfade_ms, 10_000, "边界值 10000 不变");
     }
 }
