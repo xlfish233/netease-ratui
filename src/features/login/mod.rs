@@ -131,6 +131,11 @@ pub async fn handle_login_event(
                     NeteaseCommand::UserAccount { req_id: id },
                     "NeteaseActor 通道已关闭：UserAccount 发送失败",
                 );
+            } else if status.code == 800 {
+                // 二维码已过期：清掉 unikey 让轮询定时器停转，等待重新生成
+                app.login_unikey = None;
+                app.login_status = "二维码已过期，按 l 重新生成".to_owned();
+                effects.emit_state(app);
             } else {
                 app.login_status = format!("扫码状态 code={} {}", status.code, status.message);
                 effects.emit_state(app);
@@ -224,4 +229,84 @@ pub fn render_qr_ascii(url: &str) -> String {
     code.render::<qrcode::render::unicode::Dense1x2>()
         .quiet_zone(true)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle_login_event;
+    use crate::app::App;
+    use crate::core::CoreEffects;
+    use crate::core::infra::{RequestKey, RequestTracker};
+    use crate::domain::model::LoginStatus;
+    use crate::netease::actor::NeteaseEvent;
+
+    async fn qr_status_event(
+        app: &mut App,
+        tracker: &mut RequestTracker<RequestKey>,
+        status: LoginStatus,
+    ) -> bool {
+        let mut req_id = 1u64;
+        let id = tracker.issue(RequestKey::LoginQrPoll, || {
+            crate::core::utils::next_id(&mut req_id)
+        });
+        let mut effects = CoreEffects::default();
+        handle_login_event(
+            &NeteaseEvent::LoginQrStatus { req_id: id, status },
+            app,
+            &mut 0,
+            tracker,
+            &mut effects,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn qr_expired_clears_unikey_and_stops_polling() {
+        let mut app = App {
+            login_unikey: Some("dead-key".to_owned()),
+            ..Default::default()
+        };
+        let mut tracker = RequestTracker::new();
+
+        let handled = qr_status_event(
+            &mut app,
+            &mut tracker,
+            LoginStatus {
+                code: 800,
+                message: "二维码已过期".to_owned(),
+                logged_in: false,
+            },
+        )
+        .await;
+
+        assert!(handled);
+        // unikey 必须被清掉，否则轮询定时器会拿死 key 永久轮询
+        assert!(app.login_unikey.is_none());
+        assert_eq!(app.login_status, "二维码已过期，按 l 重新生成");
+    }
+
+    #[tokio::test]
+    async fn qr_success_still_logs_in() {
+        let mut app = App {
+            login_unikey: Some("live-key".to_owned()),
+            ..Default::default()
+        };
+        let mut tracker = RequestTracker::new();
+
+        let handled = qr_status_event(
+            &mut app,
+            &mut tracker,
+            LoginStatus {
+                code: 803,
+                message: "二维码扫描成功".to_owned(),
+                logged_in: true,
+            },
+        )
+        .await;
+
+        assert!(handled);
+        assert!(app.logged_in);
+        assert_eq!(app.login_status, "登录成功");
+        assert_eq!(app.view, crate::app::View::Playlists);
+    }
 }

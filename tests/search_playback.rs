@@ -31,4 +31,7 @@ async fn search_play_selected_uses_song_url_request() {
 
     assert!(tracker.accept(&RequestKey::SongUrl, 1));
     assert!(titles.contains_key(&1));
+    // 单曲播放后队列必须包含这首歌且有当前曲目，否则 Ended/Next/Prev/seek 全部失效
+    assert_eq!(app.play_queue.songs().len(), 1);
+    assert_eq!(app.play_queue.current().map(|s| s.id), Some(1));
 }

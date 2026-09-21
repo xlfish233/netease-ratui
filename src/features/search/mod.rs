@@ -109,7 +109,8 @@ pub async fn handle_search_command(
         }
         AppCommand::SearchPlaySelected => {
             if let Some(s) = app.search_results.get(app.search_selected) {
-                app.play_queue.clear();
+                // 单曲播放：队列只装这首歌，Ended/Next/Prev/seek 才有对象
+                let _old = app.play_queue.set_songs(vec![s.clone()], Some(0));
                 let title = format!("{} - {}", s.name, s.artists);
                 app.play_status = format!("获取播放链接中: {title}");
                 effects.emit_state(app);
