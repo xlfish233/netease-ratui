@@ -14,7 +14,7 @@ pub fn draw_toast(f: &mut Frame, area: Rect, toast: &Toast) {
         ToastLevel::Info => ("ℹ️ ", Color::Gray),
     };
 
-    let paragraph = Paragraph::new(format!("{} {}", icon, &toast.message))
+    let paragraph = Paragraph::new(format!("{} {}", icon, toast.message))
         .block(
             Block::default()
                 .borders(Borders::ALL)

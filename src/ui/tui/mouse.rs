@@ -214,7 +214,7 @@ async fn handle_mouse_with_canvas(
 /// - 选中项已在可视区内（selected + 1 <= visible_height）→ 不滚动，offset = 0；
 /// - 否则窗口下滑使选中项贴底 → offset = selected + 1 - visible_height；
 /// - 条目数不超过可视高 → 选中项必然在屏内 → offset = 0。
-/// selected 超出条目范围时按最后一项计（与视图 select 前的 clamp 一致）。
+///   selected 超出条目范围时按最后一项计（与视图 select 前的 clamp 一致）。
 fn visible_offset(selected: usize, item_count: usize, visible_height: usize) -> usize {
     if item_count == 0 || visible_height == 0 {
         return 0;
