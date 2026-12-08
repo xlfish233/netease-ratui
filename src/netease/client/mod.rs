@@ -13,6 +13,7 @@ use cookie::{cookie_obj_to_string, create_header_cookie, process_cookie_object, 
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, SET_COOKIE, USER_AGENT};
 use serde_json::{Value, json};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use types::{UA_API_IPHONE, UA_LINUX, UA_WEAPI_PC};
@@ -34,6 +35,8 @@ pub struct NeteaseClient {
     /// 保证「快照→写文件」整体有序，防止并发任务的旧快照覆盖新状态
     ///（如登出后被并发搜索任务的旧快照把 cookie 写回来）。
     save_lock: Arc<Mutex<()>>,
+    /// 匿名注册失败标记：上游 `register/anonimous` 停用后，避免每次请求都白跑一趟注册
+    anon_register_failed: Arc<AtomicBool>,
 }
 
 impl NeteaseClient {
@@ -63,6 +66,7 @@ impl NeteaseClient {
             http,
             state: Arc::new(RwLock::new(config::load_state(&cfg.data_dir)?)),
             save_lock: Arc::new(Mutex::new(())),
+            anon_register_failed: Arc::new(AtomicBool::new(false)),
             cfg,
         };
 
@@ -132,7 +136,16 @@ impl NeteaseClient {
                 return Ok(());
             }
         }
-        self.register_anonymous().await?;
+        // 上游 /api/register/anonimous 已停用（各加密/参数变体均返回裸 {"code":400}），
+        // 而搜索/歌曲URL/歌词/扫码等匿名路径无需 MUSIC_A 即可正常访问。
+        // 故注册失败只告警降级，不挡匿名只读路径；失败后本进程内不再重试（重启自愈）。
+        if self.anon_register_failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Err(e) = self.register_anonymous().await {
+            self.anon_register_failed.store(true, Ordering::Relaxed);
+            tracing::warn!(err = %e, "匿名注册失败，降级为无 Cookie 匿名访问");
+        }
         Ok(())
     }
 
