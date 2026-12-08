@@ -40,16 +40,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
 
       - name: Format
-        run: cargo fmt --check
+        run: cargo fmt --check --all
 
       - name: Clippy
-        run: cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
+        run: cargo clippy --workspace --target ${{ matrix.target }} --all-targets -- -D warnings
 
       - name: Install nextest
         run: cargo install cargo-nextest --locked
 
       - name: Test
-        run: cargo nextest run --target ${{ matrix.target }}
+        run: cargo nextest run --workspace --target ${{ matrix.target }}
 
       - name: Coverage (Linux only)
         if: runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-gnu'
@@ -57,7 +57,7 @@ jobs:
           rustup component add llvm-tools-preview
           cargo install cargo-llvm-cov
           mkdir -p coverage
-          cargo llvm-cov nextest --lcov --output-path coverage/lcov.info
+          cargo llvm-cov nextest --workspace --lcov --output-path coverage/lcov.info
 
       - name: Upload coverage to Codecov
         if: runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-gnu'

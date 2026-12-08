@@ -1,0 +1,9 @@
+[package]
+name = "wsl-audio-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "WSL/WSLg 音频通路三级验证：环境 → paplay → aplay → rodio 直放（见 TESTING.md「WSL 音频」）"
+
+[dependencies]
+rodio = { version = "0.21", default-features = false, features = ["symphonia-all", "playback"] }

@@ -6,22 +6,22 @@ all: test
 # 运行所有测试
 test:
 	@echo "Running tests..."
-	cargo nextest run
+	cargo nextest run --workspace
 
 # 格式化代码
 fmt:
 	@echo "Formatting code..."
-	cargo fmt
+	cargo fmt --all
 
 # 检查代码格式
 fmt-check:
 	@echo "Checking code format..."
-	cargo fmt --check
+	cargo fmt --check --all
 
 # 运行 clippy
 clippy:
 	@echo "Running clippy..."
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 
 # 运行应用
 run:

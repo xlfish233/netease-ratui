@@ -39,3 +39,7 @@ toml = "0.8"
 
 [dev-dependencies]
 mockito = "1.6"
+
+[workspace]
+members = ["tools/ncm-probe", "tools/tui-e2e", "tools/wsl-audio-check"]
+resolver = "3"

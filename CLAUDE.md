@@ -17,6 +17,11 @@ make check                   # Run all checks (fmt + clippy + test)
 cargo run -- --no-audio                    # No audio output
 cargo run -- skip-login "keywords" --limit 5  # Anonymous search test
 cargo run -- qr-key                        # QR login debug
+
+# Dev tools (workspace members, see TESTING.md)
+cargo run -p ncm-probe -- eapi /api/cloudsearch/pc '{"s":"周杰伦","type":1,"limit":5,"offset":0,"total":true}'  # Upstream API probe (independent weapi/eapi)
+cargo run -p wsl-audio-check               # WSL/WSLg audio path check (beep test)
+cargo run -p tui-e2e -- --keywords 周杰伦   # TUI e2e smoke (tmux-driven, prints QR if logged out)
 ```
 
 Linux requires `libasound2-dev` for ALSA audio support.
