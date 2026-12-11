@@ -402,6 +402,7 @@ impl App {
 pub struct AppSnapshot {
     pub view: View,
     pub logged_in: bool,
+    pub account_nickname: Option<String>,
     pub ui_focus: UiFocus,
     pub help_visible: bool,
     pub toast: Option<Toast>,
@@ -609,6 +610,7 @@ impl AppSnapshot {
         Self {
             view: app.view,
             logged_in: app.logged_in,
+            account_nickname: app.account_nickname.clone(),
             ui_focus: app.ui_focus,
             help_visible: app.help_visible,
             toast: app.toast.clone(),

@@ -1,11 +1,13 @@
+use super::panels::queue_preview_lines;
 use super::styles::focus_style;
-use crate::app::{PlaylistMode, PlaylistsSnapshot};
+use crate::app::{AppSnapshot, PlaylistMode, PlaylistsSnapshot};
 use ratatui::{
     Frame,
+    layout::{Constraint, Direction, Layout},
     prelude::Rect,
     style::{Color, Style},
-    text::{Line, Text},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    text::Line,
+    widgets::{Block, Borders, List, ListItem, Paragraph},
 };
 
 pub(super) fn draw_playlist_list(
@@ -39,7 +41,7 @@ pub(super) fn draw_playlist_list(
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("歌单[2]")
+                .title("歌单")
                 .border_style(border),
         )
         .highlight_style(Style::default().fg(Color::Yellow));
@@ -55,20 +57,34 @@ pub(super) fn draw_playlist_list(
     f.render_stateful_widget(list, area, &mut st);
 }
 
-pub(super) fn draw_playlists(f: &mut Frame, area: Rect, state: &PlaylistsSnapshot, active: bool) {
+pub(super) fn draw_playlists(
+    f: &mut Frame,
+    area: Rect,
+    state: &PlaylistsSnapshot,
+    active: bool,
+    app: &AppSnapshot,
+) {
     let border = focus_style(active);
     if matches!(state.playlist_mode, PlaylistMode::Tracks) {
+        // 右栏：曲目列表 + 选中/队列信息条
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(5)])
+            .split(area);
+
         let items: Vec<ListItem> = state
             .playlist_tracks
             .iter()
             .enumerate()
-            .map(|(i, s)| ListItem::new(Line::from(format!("{}. {}-{}", i + 1, s.name, s.artists))))
+            .map(|(i, s)| {
+                ListItem::new(Line::from(format!("{}. {} - {}", i + 1, s.name, s.artists)))
+            })
             .collect();
         let list = List::new(items)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("歌曲[3](↑↓选择 p 播放 b 返回)")
+                    .title("歌曲")
                     .border_style(border),
             )
             .highlight_style(Style::default().fg(Color::Yellow));
@@ -81,27 +97,43 @@ pub(super) fn draw_playlists(f: &mut Frame, area: Rect, state: &PlaylistsSnapsho
                     .min(state.playlist_tracks.len().saturating_sub(1)),
             ));
         }
-        f.render_stateful_widget(list, area, &mut st);
+        f.render_stateful_widget(list, chunks[0], &mut st);
+
+        let mut lines = Vec::new();
+        if let Some(s) = state.playlist_tracks.get(state.playlist_tracks_selected) {
+            lines.push(Line::from(format!("歌曲: {}", s.name)));
+            lines.push(Line::from(format!("艺人: {}", s.artists)));
+        }
+        lines.push(Line::from(""));
+        let queue_max = (chunks[1].height.saturating_sub(2) as usize).saturating_sub(lines.len());
+        lines.extend(queue_preview_lines(app, queue_max));
+        let info = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("选中详情")
+                .border_style(border),
+        );
+        f.render_widget(info, chunks[1]);
     } else {
-        let selected = state.playlists.get(state.playlists_selected);
-        let hint = if let Some(p) = selected {
-            format!("选中:{}({}首)\n回车打开歌单", p.name, p.track_count)
+        // 右栏：歌单详情 + 队列
+        let mut lines = Vec::new();
+        if let Some(p) = state.playlists.get(state.playlists_selected) {
+            lines.push(Line::from(format!("歌单: {}", p.name)));
+            lines.push(Line::from(format!("曲目: {} 首", p.track_count)));
+            lines.push(Line::from(""));
+            lines.push(Line::from("Enter 打开歌单"));
         } else {
-            "暂无歌单，等待登录后加载".to_owned()
-        };
-        let text = Text::from(vec![
-            Line::from(state.playlists_status.as_str()),
-            Line::from(""),
-            Line::from(hint),
-        ]);
-        let panel = Paragraph::new(text)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("歌单详情[3]")
-                    .border_style(border),
-            )
-            .wrap(Wrap { trim: false });
+            lines.push(Line::from("暂无歌单，等待登录后加载"));
+        }
+        lines.push(Line::from(""));
+        let queue_max = (area.height.saturating_sub(2) as usize).saturating_sub(lines.len());
+        lines.extend(queue_preview_lines(app, queue_max));
+        let panel = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("歌单详情")
+                .border_style(border),
+        );
         f.render_widget(panel, area);
     }
 }

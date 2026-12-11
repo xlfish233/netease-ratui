@@ -1,4 +1,5 @@
 use super::header::tab_title;
+use super::layout::{FOOTER_HEIGHT, HEADER_HEIGHT, LEFT_WIDTH, TOAST_HEIGHT};
 use super::player_status::footer_progress_line;
 use super::utils::{canvas_rect, is_unauth_login_page};
 use crate::app::{AppSnapshot, AppViewSnapshot, PlaylistMode, View, tab_configs};
@@ -12,12 +13,6 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-/// Layout constants matching layout.rs
-const HEADER_HEIGHT: u16 = 3;
-const FOOTER_HEIGHT: u16 = 3;
-const TOAST_HEIGHT: u16 = 3;
-const LEFT_WIDTH: u16 = 24;
-const CENTER_WIDTH: u16 = 58;
 /// 列表块上下边框总行数：视图 List 均带 `Block::default().borders(Borders::ALL)`，
 /// 面板高减去此值即列表可视行数。
 const LIST_BORDER_HEIGHT: u16 = 2;
@@ -195,16 +190,13 @@ async fn handle_mouse_with_canvas(
     let list_visible_height =
         ((body_end - body_start) as usize).saturating_sub(LIST_BORDER_HEIGHT as usize);
 
-    // Determine which body panel was clicked
+    // Determine which body panel was clicked（两栏：左=导航/信息，右=主内容）
     if column < LEFT_WIDTH {
-        // Left panel click
+        // 左栏点击
         handle_left_panel_click(app, row - body_start, list_visible_height, tx).await;
-    } else if column < LEFT_WIDTH + CENTER_WIDTH {
-        // Center panel click
-        handle_center_panel_click(app, row - body_start, list_visible_height, tx).await;
     } else {
-        // Right panel: no list click action, invalidate double-click
-        DOUBLE_CLICK.with(|dc| dc.borrow_mut().invalidate());
+        // 右栏（主内容）点击
+        handle_center_panel_click(app, row - body_start, list_visible_height, tx).await;
     }
 }
 
@@ -589,26 +581,6 @@ mod tests {
         run_mouse(&snapshot, mouse, &tx).await;
 
         assert!(rx.try_recv().is_err(), "点击列表底部之外不应发送命令");
-    }
-
-    /// Click on right panel should not trigger any list selection
-    #[tokio::test]
-    async fn click_right_panel_does_not_select() {
-        let mut app = App {
-            view: View::Search,
-            logged_in: true,
-            ..Default::default()
-        };
-        app.search_results = Arc::new(vec![song(1, "Result A", "Artist A")]);
-        let snapshot = AppSnapshot::from_app(&app);
-
-        let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
-
-        // Click on right panel (col >= LEFT_WIDTH + CENTER_WIDTH)
-        let mouse = make_mouse_event(LEFT_WIDTH + CENTER_WIDTH + 5, HEADER_HEIGHT + 1, 0, 0);
-        run_mouse(&snapshot, mouse, &tx).await;
-
-        assert!(rx.try_recv().is_err(), "右侧面板点击不应发送命令");
     }
 
     /// Click in footer area without a playing song should not trigger anything
@@ -1318,8 +1290,8 @@ mod tests {
 
         // Click on row 0 (tabs row), at a tab position
         // Tab configs for logged_in: ["歌单", "搜索", "歌词", "设置"]
-        // Tab 0 渲染为 " 歌单[F1] "（"歌单[F1]" CJK 双宽共 8 列，含 padding 占 10 列），
-        // 占 col 0-9；col 10 为分隔符
+        // Tab 0 渲染为 " 歌单 [F1] "（"歌单 [F1]" CJK 双宽共 9 列，含 padding 占 11 列），
+        // 占 col 0-10；col 11 为分隔符
         let mouse = make_mouse_event(1, 0, 0, 0);
         run_mouse(&snapshot, mouse, &tx).await;
 
@@ -1343,15 +1315,15 @@ mod tests {
         };
         let snapshot = AppSnapshot::from_app(&app);
 
-        // 可见布局: " 歌单[F1] | 搜索[F2] | 歌词[F3] | 设置[F4] "
-        // tab0 占 col 0-9，分隔符 col 10，tab1 从 col 11 开始（占 col 11-20）
+        // 可见布局: " 歌单 [F1] | 搜索 [F2] | 歌词 [F3] | 设置 [F4] "
+        // tab0 占 col 0-10，分隔符 col 11，tab1 从 col 12 开始（占 col 12-22）
         assert_eq!(
-            calculate_tab_index(&snapshot, 11),
+            calculate_tab_index(&snapshot, 12),
             Some(1),
             "点可见第 2 个 tab 起始列应命中 index 1"
         );
         assert_eq!(
-            calculate_tab_index(&snapshot, 10),
+            calculate_tab_index(&snapshot, 11),
             None,
             "点 tab0/tab1 之间的分隔符列应返回 None"
         );
@@ -1379,8 +1351,8 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
 
-        // tab1（" 搜索[F2] "）起始列 col 11
-        let mouse = make_mouse_event(11, 0, 0, 0);
+        // tab1（" 搜索 [F2] "）起始列 col 12
+        let mouse = make_mouse_event(12, 0, 0, 0);
         run_mouse(&snapshot, mouse, &tx).await;
 
         let cmd = rx.try_recv().expect("应发送 TabTo 命令");
@@ -1404,7 +1376,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<AppCommand>(8);
 
-        let mouse = make_mouse_event(10, 0, 0, 0);
+        let mouse = make_mouse_event(11, 0, 0, 0);
         run_mouse(&snapshot, mouse, &tx).await;
 
         assert!(rx.try_recv().is_err(), "点击分隔符列不应发送命令");
@@ -1638,8 +1610,8 @@ mod tests {
     }
 
     /// 列表滚动后点击顶部可见行应选中滚动偏移后的条目，而非第 0 条。
-    /// 画布高 21 → body 高 12 → 列表可视 10 行；20 条、selected=15 时
-    /// offset = 15 + 1 - 10 = 6，顶部可见行是条目 6。
+    /// 画布高 21 → body 高 13 → 列表可视 11 行；20 条、selected=15 时
+    /// offset = 15 + 1 - 11 = 5，顶部可见行是条目 5。
     #[tokio::test]
     async fn click_scrolled_list_top_row_selects_offset_item() {
         let mut app = App {
@@ -1669,8 +1641,8 @@ mod tests {
 
         let cmd = rx.try_recv().expect("应发送 SearchMoveTo 命令");
         assert!(
-            matches!(cmd, AppCommand::SearchMoveTo { index } if index == 6),
-            "滚动后点击顶部可见行应选中 index 6，实际收到 {:?}",
+            matches!(cmd, AppCommand::SearchMoveTo { index } if index == 5),
+            "滚动后点击顶部可见行应选中 index 5，实际收到 {:?}",
             cmd
         );
         assert!(rx.try_recv().is_err(), "不应发送其他命令");
@@ -1707,7 +1679,7 @@ mod tests {
     }
 
     /// 左面板歌单列表同样加滚动偏移：选中项贴底后（生产画布恒为 29 行，
-    /// 列表可视 18 行）点击顶部可见行选中偏移后的歌单，双击打开同一歌单
+    /// 列表可视 19 行）点击顶部可见行选中偏移后的歌单，双击打开同一歌单
     #[tokio::test]
     async fn double_click_scrolled_left_panel_opens_offset_playlist() {
         let mut app = App {
@@ -1725,7 +1697,7 @@ mod tests {
                 })
                 .collect(),
         );
-        // 25 条、可视 18 行、selected=24 贴底 → offset = 24 + 1 - 18 = 7
+        // 25 条、可视 19 行、selected=24 贴底 → offset = 24 + 1 - 19 = 6
         app.playlists_selected = 24;
         let snapshot = AppSnapshot::from_app(&app);
 
@@ -1736,8 +1708,8 @@ mod tests {
         run_mouse_keep_dc(&snapshot, mouse1, &tx).await;
         let cmd = rx.try_recv().expect("第一次点击应发送选中命令");
         assert!(
-            matches!(cmd, AppCommand::PlaylistsMoveTo { index } if index == 7),
-            "滚动后点击顶部可见行应选中歌单 index 7，实际收到 {:?}",
+            matches!(cmd, AppCommand::PlaylistsMoveTo { index } if index == 6),
+            "滚动后点击顶部可见行应选中歌单 index 6，实际收到 {:?}",
             cmd
         );
 

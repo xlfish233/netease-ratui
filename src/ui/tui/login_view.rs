@@ -38,11 +38,7 @@ fn draw_login_full_page(f: &mut Frame, area: Rect, state: &LoginSnapshot, logged
             state.login_status
         );
         let hint_block = Paragraph::new(hint)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Cookie 登录[3]"),
-            )
+            .block(Block::default().borders(Borders::ALL).title("Cookie 登录"))
             .wrap(Wrap { trim: false });
         f.render_widget(hint_block, chunks[0]);
 
@@ -83,11 +79,7 @@ fn draw_login_full_page(f: &mut Frame, area: Rect, state: &LoginSnapshot, logged
         qr_hint
     );
     let qr_block = Paragraph::new(Text::from(qr_display))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("二维码登录[3]"),
-        )
+        .block(Block::default().borders(Borders::ALL).title("二维码登录"))
         .wrap(Wrap { trim: false });
     f.render_widget(qr_block, chunks[0]);
 
@@ -164,11 +156,7 @@ fn draw_login_compact(f: &mut Frame, area: Rect, state: &LoginSnapshot, logged_i
         qr_hint
     );
     let qr_block = Paragraph::new(Text::from(qr_display))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("二维码登录[3]"),
-        )
+        .block(Block::default().borders(Borders::ALL).title("二维码登录"))
         .wrap(Wrap { trim: false });
     f.render_widget(qr_block, chunks[0]);
 
@@ -192,6 +180,6 @@ fn draw_login_compact(f: &mut Frame, area: Rect, state: &LoginSnapshot, logged_i
         state.login_qr_url.as_deref().unwrap_or("-")
     );
     let info_block =
-        Paragraph::new(info).block(Block::default().borders(Borders::ALL).title("操作说明[3]"));
+        Paragraph::new(info).block(Block::default().borders(Borders::ALL).title("操作说明"));
     f.render_widget(info_block, chunks[1]);
 }

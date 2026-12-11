@@ -62,10 +62,7 @@ pub(super) fn draw_settings(
     };
 
     let group_names = ["播放", "歌词", "缓存", "账号"];
-    let title = format!(
-        "设置[3]（↑↓选择 ←→调整 Enter 操作）- {}",
-        group_names[state.settings_group_selected]
-    );
+    let title = format!("设置 · {}", group_names[state.settings_group_selected]);
 
     let list = List::new(items)
         .block(

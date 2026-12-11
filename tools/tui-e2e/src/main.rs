@@ -21,11 +21,19 @@ const COLS: u32 = 140; // TUI 最小 122x29，留余量
 const ROWS: u32 = 40;
 
 // 断言串 = 渲染面文案，UI 改版时集中在此调整
-const UI_TABS: &str = "歌单[F1]";
+const UI_TABS: &str = "歌单 [F1]";
 const UI_QR_PANEL: &str = "二维码";
-const UI_LOGIN_YES: &str = "Login:Yes";
-const UI_FOCUS_CENTER: &str = "Focus:Center";
-const UI_PLAYING: &str = "状态:播放中";
+/// 登录态信号：顶栏账号区「已登录 · 昵称」；未登录时顶栏显示「未登录」
+const UI_LOGGED_IN: &str = "已登录";
+const UI_LOGGED_OUT: &str = "未登录";
+/// 焦点在结果列表的信号：底部上下文键位条出现结果列表专属键
+const UI_RESULT_HINT: &str = "p 播放";
+const UI_PLAYING: &str = "播放中";
+
+/// 顶栏账号区显示「已登录」且全屏无「未登录」= 登录态渲染正确
+fn on_logged_in_screen(pane: &str) -> bool {
+    pane.contains(UI_LOGGED_IN) && !pane.contains(UI_LOGGED_OUT)
+}
 
 #[derive(Parser)]
 #[command(about = "tmux 驱动的 TUI 端到端测试（方法论见 TESTING.md「真机 E2E 清单」）")]
@@ -118,7 +126,7 @@ fn play_status(pane: &str) -> &str {
         return "";
     };
     let rest = &pane[i..];
-    &rest[..rest.find('│').unwrap_or(rest.len())]
+    &rest[..rest.find(['│', '\n']).unwrap_or(rest.len())]
 }
 
 /// Dense1x2 半块字符行 → 模块矩阵（1 = 深色）；一个字符编码上下两个模块行
@@ -281,10 +289,10 @@ fn main() {
 
     // ---- 登录 ----
     if logged_in() {
-        let c = wait_for(|c| c.contains(UI_LOGIN_YES), Duration::from_secs(20));
+        let c = wait_for(on_logged_in_screen, Duration::from_secs(20));
         check!(
-            "已有登录态（Login:Yes）",
-            c.contains(UI_LOGIN_YES),
+            "已有登录态（顶栏已登录）",
+            on_logged_in_screen(&c),
             String::new()
         );
     } else if args.no_login {
@@ -314,8 +322,8 @@ fn main() {
             thread::sleep(Duration::from_secs(3));
         }
         check!("扫码登录落盘（MUSIC_U）", ok, String::new());
-        let c = wait_for(|c| c.contains(UI_LOGIN_YES), Duration::from_secs(20));
-        check!("TUI Login:Yes", c.contains(UI_LOGIN_YES), String::new());
+        let c = wait_for(on_logged_in_screen, Duration::from_secs(20));
+        check!("TUI 显示已登录", on_logged_in_screen(&c), String::new());
     }
 
     // ---- 搜索 ----
@@ -333,7 +341,7 @@ fn main() {
 
     // ---- 播放（键位：Tab 到结果列表，p 播放；Enter 只用于提交搜索）----
     for _ in 0..5 {
-        if capture().contains(UI_FOCUS_CENTER) {
+        if capture().contains(UI_RESULT_HINT) {
             break;
         }
         let _ = tmux(&["send-keys", "-t", SESSION, "Tab"]);
@@ -341,7 +349,7 @@ fn main() {
     }
     check!(
         "焦点到结果列表",
-        capture().contains(UI_FOCUS_CENTER),
+        capture().contains(UI_RESULT_HINT),
         String::new()
     );
     let _ = tmux(&["send-keys", "-t", SESSION, "Down"]);

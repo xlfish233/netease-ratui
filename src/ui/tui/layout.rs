@@ -1,8 +1,10 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
-const HEADER_HEIGHT: u16 = 3;
-const FOOTER_HEIGHT: u16 = 3;
-const TOAST_HEIGHT: u16 = 3;
+pub(super) const HEADER_HEIGHT: u16 = 2;
+pub(super) const FOOTER_HEIGHT: u16 = 3;
+pub(super) const TOAST_HEIGHT: u16 = 3;
+/// 左栏（导航/信息）固定宽度；渲染与鼠标命中测试共用同一常量
+pub(super) const LEFT_WIDTH: u16 = 36;
 
 pub(super) struct CanvasLayout {
     pub header: Rect,
@@ -13,19 +15,12 @@ pub(super) struct CanvasLayout {
 
 pub(super) struct HeaderLayout {
     pub tabs: Rect,
-    pub search: Rect,
-    pub status: Rect,
+    pub context: Rect,
 }
 
 pub(super) struct BodyLayout {
     pub left: Rect,
-    pub center: Rect,
     pub right: Rect,
-}
-
-pub(super) struct RightLayout {
-    pub context: Rect,
-    pub now: Rect,
 }
 
 pub(super) fn split_canvas(canvas: Rect) -> CanvasLayout {
@@ -53,45 +48,23 @@ pub(super) fn split_canvas(canvas: Rect) -> CanvasLayout {
 pub(super) fn split_header(header: Rect) -> HeaderLayout {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(header);
 
     HeaderLayout {
         tabs: rows[0],
-        search: rows[1],
-        status: rows[2],
+        context: rows[1],
     }
 }
 
 pub(super) fn split_body(body: Rect) -> BodyLayout {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(24),
-            Constraint::Length(58),
-            Constraint::Length(40),
-        ])
+        .constraints([Constraint::Length(LEFT_WIDTH), Constraint::Min(0)])
         .split(body);
 
     BodyLayout {
         left: cols[0],
-        center: cols[1],
-        right: cols[2],
-    }
-}
-
-pub(super) fn split_right(right: Rect) -> RightLayout {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(0)])
-        .split(right);
-
-    RightLayout {
-        context: rows[0],
-        now: rows[1],
+        right: cols[1],
     }
 }

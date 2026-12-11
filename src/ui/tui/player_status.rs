@@ -1,6 +1,6 @@
 use super::utils::{br_label, fmt_mmss, playback_time_ms};
 use super::widgets::progress_bar_text;
-use crate::app::{PlayMode, PlayerSnapshot};
+use crate::app::{AppSnapshot, AppViewSnapshot, PlayMode, PlayerSnapshot, PlaylistMode, UiFocus};
 use ratatui::{
     Frame,
     prelude::Rect,
@@ -47,26 +47,58 @@ pub(super) fn footer_progress_line(player: &PlayerSnapshot) -> (String, usize, u
     (format!("{prefix}{progress}"), bar_start, bar_end)
 }
 
-pub(super) fn draw_footer(f: &mut Frame, area: Rect, player: &PlayerSnapshot, view_status: &str) {
+pub(super) fn draw_footer(f: &mut Frame, area: Rect, app: &AppSnapshot) {
+    let player = &app.player;
     let now = player.now_playing.as_deref().unwrap_or("-");
     let (progress_line, _, _) = footer_progress_line(player);
 
-    let seek_hint = if player.can_seek() {
-        "Ctrl+Left/Right Seek"
-    } else {
-        "Ctrl+Left/Right Seek(缓存完成后可用)"
-    };
-
     let lines = vec![
-        Line::from(format!("提示:{view_status}|Now:{now}")),
+        Line::from(format!("♪ {now} · {}", player.play_status)),
         Line::from(progress_line),
-        Line::from(format!(
-            "1-4 切换页 | Tab 焦点 | q 退出 | ? 帮助 | 空格 播放/暂停 | [/] 上一首/下一首 | {seek_hint} | Alt+Up/Down 音量 | M 模式"
-        )),
+        Line::from(key_hints(app)),
     ];
 
     let footer = Paragraph::new(Text::from(lines));
     f.render_widget(footer, area);
+}
+
+/// 上下文键位提示（与 keyboard.rs 的实际绑定一一对应）：焦点相关键在前，播放/全局键在后
+fn key_hints(app: &AppSnapshot) -> String {
+    let focus_part = match &app.view_state {
+        AppViewSnapshot::Playlists(state) => match (app.ui_focus, &state.playlist_mode) {
+            (UiFocus::BodyLeft, _) => "↑↓ 选择 · Enter 打开 · b 返回",
+            (UiFocus::BodyCenter, PlaylistMode::List) => "↑↓ 选择 · Enter 打开",
+            (UiFocus::BodyCenter, PlaylistMode::Tracks) => "↑↓ 选择 · p 播放 · b 返回",
+            _ => "b 返回",
+        },
+        AppViewSnapshot::Search(_) => match app.ui_focus {
+            UiFocus::HeaderSearch => "输入关键词 · Enter 搜索 · Backspace 删除",
+            UiFocus::BodyCenter => "↑↓ 选择 · p 播放 · PgUp/PgDn 翻页",
+            _ => "",
+        },
+        AppViewSnapshot::Lyrics(_) => match app.ui_focus {
+            UiFocus::BodyCenter => "↑↓ 滚动 · o 跟随/锁定 · g 回当前句",
+            _ => "",
+        },
+        AppViewSnapshot::Settings(_) => match app.ui_focus {
+            UiFocus::BodyLeft => "↑↓ 选择分组 · Enter 进入",
+            UiFocus::BodyCenter => "↑↓ 选择 · ←→ 调整 · Enter 操作",
+            _ => "",
+        },
+        AppViewSnapshot::Login(_) => "l 生成二维码 · c Cookie 登录",
+    };
+    let seek = if app.player.can_seek() {
+        "Ctrl+←/→ 快进"
+    } else {
+        "Ctrl+←/→ 快进(缓存后可用)"
+    };
+    let playback = format!("空格 播放/暂停 · [ ] 上/下曲 · M 模式 · {seek} · Alt+↑/↓ 音量");
+    let global = "Tab 焦点 · 1-4 区域 · ? 帮助 · q 退出";
+    if focus_part.is_empty() {
+        format!("{playback} · {global}")
+    } else {
+        format!("{focus_part} · {playback} · {global}")
+    }
 }
 
 #[cfg(test)]
